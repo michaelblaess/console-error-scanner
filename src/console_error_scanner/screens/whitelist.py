@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from fnmatch import fnmatch
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -15,6 +16,7 @@ from textual.widgets import Button, DataTable, Static
 from ..i18n import t
 from ..models.scan_result import ScanResult
 from ..models.whitelist import Whitelist
+from ..text_safety import clean_text
 
 
 class WhitelistScreen(ModalScreen[None]):
@@ -108,8 +110,8 @@ class WhitelistScreen(ModalScreen[None]):
                     f"{t('whitelist.path', path=self._whitelist.path)}\n"
                     f"{t('whitelist.active', count=len(self._whitelist.patterns))}"
                 )
-                yield Static(meta, id="wl-meta")
-                table: DataTable[str] = DataTable(id="wl-table", cursor_type="row", zebra_stripes=True)
+                yield Static(clean_text(meta), id="wl-meta", markup=False)
+                table: DataTable[str | Text] = DataTable(id="wl-table", cursor_type="row", zebra_stripes=True)
                 table.add_columns(
                     t("whitelist.col_number"),
                     t("whitelist.col_pattern"),
@@ -118,7 +120,7 @@ class WhitelistScreen(ModalScreen[None]):
                 hit_counts = self._count_hits()
                 for idx, pattern in enumerate(self._whitelist.patterns, start=1):
                     hits = hit_counts.get(pattern, 0)
-                    table.add_row(str(idx), pattern, str(hits), key=str(idx))
+                    table.add_row(str(idx), Text(clean_text(pattern), no_wrap=True), str(hits), key=str(idx))
                 yield table
 
             with Horizontal(id="wl-buttons"):

@@ -90,6 +90,7 @@ class ResultsDataTable(DataTable):
 
 from ..i18n import t
 from ..models.scan_result import PageStatus, ScanResult, format_page_size
+from ..text_safety import clean_text
 
 
 class ResultsTable(Vertical):
@@ -336,7 +337,7 @@ class ResultsTable(Vertical):
             # (Text-Variationsselektor) -> monochrom, nimmt die rote Style-Farbe
             # an statt als gelbes Emoji zu rendern.
             status_text = Text("⚠︎ ", style="bold red") + status_text
-        url_cell: str | Text = Text(result.url, style="bold red") if oversized else result.url
+        url_cell = _url_cell(result.url, oversized)
         # Groesse rechtsbuendig, damit die Werte (KB/MB) untereinander fluchten.
         size_cell = Text(size_str, justify="right", style="bold red" if oversized else "")
 
@@ -415,7 +416,7 @@ class ResultsTable(Vertical):
             oversized = self._is_oversized(result, scanned)
             if oversized:
                 status_text = Text("⚠︎ ", style="bold red") + status_text
-            url_cell: str | Text = Text(result.url, style="bold red") if oversized else result.url
+            url_cell = _url_cell(result.url, oversized)
             # Groesse rechtsbuendig, damit die Werte (KB/MB) untereinander fluchten.
             size_cell = Text(size_str, justify="right", style="bold red" if oversized else "")
 
@@ -585,6 +586,11 @@ class ResultsTable(Vertical):
         except Exception:
             pass
         return None
+
+
+def _url_cell(url: str, oversized: bool) -> Text:
+    """URL-Zelle als ``Text`` - einen String wertet DataTable als Markup aus."""
+    return Text(clean_text(url), style="bold red" if oversized else "", no_wrap=True)
 
 
 def _colored_count(count: int, error_style: str) -> Text:

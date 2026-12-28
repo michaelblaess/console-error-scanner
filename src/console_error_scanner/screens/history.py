@@ -6,6 +6,7 @@ eines ausgewaehlten Scans.
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -15,6 +16,7 @@ from textual.widgets import Button, DataTable, Static
 
 from ..i18n import t
 from ..models.history import History, HistoryEntry
+from ..text_safety import clean_text
 
 
 class HistoryScreen(ModalScreen[HistoryEntry | None]):
@@ -131,7 +133,13 @@ class HistoryScreen(ModalScreen[HistoryEntry | None]):
                         params.append("--no-consent")
                     param_str = "  ".join(params) if params else "-"
 
-                    table.add_row(str(idx), date_str, host, param_str, key=str(idx))
+                    table.add_row(
+                        str(idx),
+                        Text(clean_text(date_str), no_wrap=True),
+                        Text(clean_text(host), no_wrap=True),
+                        Text(clean_text(param_str), no_wrap=True),
+                        key=str(idx),
+                    )
 
                 yield table
 

@@ -12,7 +12,10 @@ import httpx
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
 from ..i18n import t
+from ..models.cookies import browser_cookies
 from ..models.scan_result import ErrorType, PageError, PageStatus, ResourceSize, ScanResult
+from ..text_safety import is_web_url, markup_safe
+from .chromium import sandbox_enabled
 from .rate_limit import RateLimiter
 
 
@@ -25,6 +28,11 @@ class Scanner:
 
     MAX_RETRIES = 3
     BACKOFF_BASE_SECONDS = 5
+
+    # Obergrenzen je Seite: eine Seite, die in einer Schleife meldet, darf den
+    # Speicher nicht fuellen und die Ergebnisse der anderen Seiten gefaehrden.
+    MAX_MESSAGES_PER_PAGE = 1000
+    MAX_TEXT_LENGTH = 4000
 
     # Realistischer Chrome User-Agent (kein HeadlessChrome, kein Playwright)
     DEFAULT_USER_AGENT = (
@@ -52,6 +60,7 @@ class Scanner:
         trigger_lazy_load: bool = True,
         proxy: str = "",
         rate_per_minute: int = 60,
+        cookie_target: str = "",
     ) -> None:
         self.concurrency = concurrency
         self.timeout = timeout
@@ -59,6 +68,8 @@ class Scanner:
         self.console_level = console_level
         self.user_agent = user_agent or self.DEFAULT_USER_AGENT
         self.cookies = cookies or []
+        # Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
+        self.cookie_target = cookie_target
         self.accept_consent = accept_consent
         self.trigger_lazy_load = trigger_lazy_load
         # 0 = kein Limit. Jede Seite laeuft durch einen echten Browser und
@@ -131,7 +142,7 @@ class Scanner:
                     if on_result:
                         on_result(result)
 
-                    log(t("scanner.scanning_url", current=index + 1, total=total, url=result.url))
+                    log(t("scanner.scanning_url", current=index + 1, total=total, url=markup_safe(result.url)))
                     # Harter Wall-Clock-Cap pro URL: garantiert, dass eine
                     # haengende Seite (egal an welcher Stelle) die gesamte
                     # gather()-Schleife NICHT blockiert - sonst wird der Scan nie
@@ -145,7 +156,7 @@ class Scanner:
                         )
                     except TimeoutError:
                         result.status = PageStatus.TIMEOUT
-                        log(f"  [bold red]{t('scanner.hard_timeout', url=result.url)}[/bold red]")
+                        log(f"  [bold red]{t('scanner.hard_timeout', url=markup_safe(result.url))}[/bold red]")
                     completed += 1
 
                     if on_result:
@@ -157,13 +168,13 @@ class Scanner:
                     error_info = ""
                     if result.has_issues:
                         error_info = t("scanner.result_errors", count=result.total_error_count)
-                    log(f"  [{status_text}] {result.url} ({result.load_time_ms / 1000:.1f}s){error_info}")
+                    log(f"  [{status_text}] {markup_safe(result.url)} ({result.load_time_ms / 1000:.1f}s){error_info}")
 
             tasks = [scan_with_semaphore(result, idx) for idx, result in enumerate(results)]
             await asyncio.gather(*tasks, return_exceptions=True)
 
         except Exception as e:
-            log(f"[red]{t('scanner.critical_error', error=e)}[/red]")
+            log(f"[red]{t('scanner.critical_error', error=markup_safe(e))}[/red]")
         finally:
             await self._cleanup()
             log(t("scanner.browser_closed"))
@@ -181,6 +192,12 @@ class Scanner:
             result: ScanResult das befuellt wird.
             log: Logging-Callback.
         """
+        if not is_web_url(result.url):
+            # Auch file:// waere sonst ein gueltiges Navigationsziel
+            result.status = PageStatus.ERROR
+            log(f"  [bold red]{t('scanner.url_rejected', url=markup_safe(result.url))}[/bold red]")
+            return
+
         for attempt in range(self.MAX_RETRIES):
             # Nach einem Abbruch keinen weiteren Versuch mehr starten - sonst
             # haengt der Lauf noch im Backoff (5/10/20 s), obwohl der Anwender
@@ -200,7 +217,7 @@ class Scanner:
                 if attempt < self.MAX_RETRIES - 1:
                     wait_time = self.BACKOFF_BASE_SECONDS * (2**attempt)
                     log(
-                        f"  {t('scanner.retry', attempt=attempt + 1, max=self.MAX_RETRIES, url=result.url, wait=wait_time, error=error_msg)}"
+                        f"  {t('scanner.retry', attempt=attempt + 1, max=self.MAX_RETRIES, url=markup_safe(result.url), wait=wait_time, error=markup_safe(error_msg))}"
                     )
 
                     # Netzwerk-Check vor Retry
@@ -216,12 +233,12 @@ class Scanner:
                         try:
                             self._browser = await self._launch_browser()
                         except Exception as browser_err:
-                            log(f"  {t('scanner.browser_recovery_failed', error=browser_err)}")
+                            log(f"  {t('scanner.browser_recovery_failed', error=markup_safe(browser_err))}")
                 else:
                     # Letzter Versuch fehlgeschlagen
                     result.status = PageStatus.TIMEOUT if "timeout" in error_msg.lower() else PageStatus.ERROR
                     log(
-                        f"  [bold red]{t('scanner.failed_after_retries', max=self.MAX_RETRIES, error=error_msg)}[/bold red]"
+                        f"  [bold red]{t('scanner.failed_after_retries', max=self.MAX_RETRIES, error=markup_safe(error_msg))}[/bold red]"
                     )
 
     async def _do_scan_page(
@@ -256,21 +273,38 @@ class Scanner:
             raise RuntimeError("Scan abgebrochen")
 
         # Custom Cookies setzen (z.B. Auth-Cookies fuer Test-Umgebungen)
-        if self.cookies:
-            parsed = urlparse(result.url)
-            domain = parsed.hostname or ""
-            cookie_list = [
-                {
-                    "name": c["name"],
-                    "value": c["value"],
-                    "domain": domain,
-                    "path": "/",
-                }
-                for c in self.cookies
-            ]
-            await context.add_cookies(cookie_list)
+        cookie_list = browser_cookies(self.cookies, self.cookie_target, result.url)
+        if cookie_list:
+            await context.add_cookies(cookie_list)  # type: ignore[arg-type]
 
         page = await context.new_page()
+
+        seen = {(e.error_type, e.message, e.source) for e in result.errors}
+        dropped = 0
+        detail_lines = 0
+
+        def record(error_type: ErrorType, message: str, source: str, line_number: int = 0) -> None:
+            """Uebernimmt eine Meldung, gekuerzt und bis zur Obergrenze je Seite."""
+            nonlocal dropped
+            message = message[: self.MAX_TEXT_LENGTH]
+            source = source[: self.MAX_TEXT_LENGTH]
+            key = (error_type, message, source)
+            if key in seen:
+                return
+            if len(result.errors) >= self.MAX_MESSAGES_PER_PAGE:
+                dropped += 1
+                return
+            seen.add(key)
+            result.errors.append(
+                PageError(error_type=error_type, message=message, source=source, line_number=line_number)
+            )
+
+        def log_detail(msg: str) -> None:
+            """Protokolliert eine von der Seite ausgeloeste Zeile bis zur Obergrenze."""
+            nonlocal detail_lines
+            detail_lines += 1
+            if detail_lines <= self.MAX_MESSAGES_PER_PAGE:
+                log(msg)
 
         try:
             page.set_default_timeout(self.timeout * 1000)
@@ -288,7 +322,7 @@ class Scanner:
                 """Handler fuer Audits.issueAdded - faengt CSP-Violations."""
                 issue = params.get("issue", {})
                 code = issue.get("code", "")
-                log(f"    [dim][CDP Audits] code={code}[/dim]")
+                log_detail(f"    [dim][CDP Audits] code={markup_safe(code)}[/dim]")
                 details = issue.get("details", {})
 
                 if code == "ContentSecurityPolicyIssue":
@@ -308,14 +342,7 @@ class Scanner:
                     if blocked_url:
                         msg += f" blocked {blocked_url}"
 
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.CONSOLE_WARNING,
-                            message=msg,
-                            source=source_url or blocked_url,
-                            line_number=source_line,
-                        )
-                    )
+                    record(ErrorType.CONSOLE_WARNING, msg, source_url or blocked_url, source_line)
 
             cdp_client.on("Audits.issueAdded", on_cdp_issue)
 
@@ -326,35 +353,14 @@ class Scanner:
                 source = entry.get("source", "")
                 url = entry.get("url", "")
                 line = entry.get("lineNumber", 0)
-                log(f"    [dim][CDP Log] source={source} text={text[:80]}[/dim]")
+                log_detail(f"    [dim][CDP Log] source={markup_safe(source)} text={markup_safe(text[:80])}[/dim]")
 
                 if source in ("security", "violation"):
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.CONSOLE_WARNING,
-                            message=f"CSP violation: {text}",
-                            source=url,
-                            line_number=line,
-                        )
-                    )
+                    record(ErrorType.CONSOLE_WARNING, f"CSP violation: {text}", url, line)
                 elif source == "intervention":
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.CONSOLE_WARNING,
-                            message=f"Intervention: {text}",
-                            source=url,
-                            line_number=line,
-                        )
-                    )
+                    record(ErrorType.CONSOLE_WARNING, f"Intervention: {text}", url, line)
                 elif source == "deprecation" and self.console_level == "all":
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.CONSOLE_WARNING,
-                            message=f"Deprecation: {text}",
-                            source=url,
-                            line_number=line,
-                        )
-                    )
+                    record(ErrorType.CONSOLE_WARNING, f"Deprecation: {text}", url, line)
 
             cdp_client.on("Log.entryAdded", on_cdp_log)
 
@@ -364,7 +370,7 @@ class Scanner:
             def on_console(msg):
                 msg_type = msg.type
                 text = msg.text or ""
-                log(f"    [dim][Console {msg_type}] {text[:100]}[/dim]")
+                log_detail(f"    [dim][Console {msg_type}] {markup_safe(text[:100])}[/dim]")
                 if msg_type not in captured_types:
                     return
 
@@ -378,14 +384,7 @@ class Scanner:
                 # error -> CONSOLE_ERROR, alles andere -> CONSOLE_WARNING
                 error_type = ErrorType.CONSOLE_ERROR if msg_type == "error" else ErrorType.CONSOLE_WARNING
 
-                result.errors.append(
-                    PageError(
-                        error_type=error_type,
-                        message=text,
-                        source=location.get("url", ""),
-                        line_number=location.get("lineNumber", 0),
-                    )
-                )
+                record(error_type, text, location.get("url", ""), location.get("lineNumber", 0))
 
             page.on("console", on_console)
 
@@ -394,14 +393,7 @@ class Scanner:
             # und werden NICHT ueber page.on("console") erfasst!
             def on_pageerror(error):
                 error_msg = str(error) if error else "(unknown error)"
-                result.errors.append(
-                    PageError(
-                        error_type=ErrorType.CONSOLE_ERROR,
-                        message=error_msg,
-                        source="",
-                        line_number=0,
-                    )
-                )
+                record(ErrorType.CONSOLE_ERROR, error_msg, "")
 
             page.on("pageerror", on_pageerror)
 
@@ -433,29 +425,11 @@ class Scanner:
                     result.http_status_code = status
 
                 if status == 404:
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.HTTP_404,
-                            message=f"HTTP 404: {url}",
-                            source=url,
-                        )
-                    )
+                    record(ErrorType.HTTP_404, f"HTTP 404: {url}", url)
                 elif 400 <= status < 500:
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.HTTP_4XX,
-                            message=f"HTTP {status}: {url}",
-                            source=url,
-                        )
-                    )
+                    record(ErrorType.HTTP_4XX, f"HTTP {status}: {url}", url)
                 elif 500 <= status < 600:
-                    result.errors.append(
-                        PageError(
-                            error_type=ErrorType.HTTP_5XX,
-                            message=f"HTTP {status}: {url}",
-                            source=url,
-                        )
-                    )
+                    record(ErrorType.HTTP_5XX, f"HTTP {status}: {url}", url)
 
             page.on("response", on_response)
 
@@ -466,18 +440,11 @@ class Scanner:
                     return
                 failure_text = failure or ""
                 url = request.url
-                log(f"    [dim][ReqFail] {failure_text} - {url[:80]}[/dim]")
+                log_detail(f"    [dim][ReqFail] {markup_safe(failure_text)} - {markup_safe(url[:80])}[/dim]")
                 # Nur relevante Fehler erfassen, nicht Abbrueche durch Navigation
                 if "net::ERR_ABORTED" in failure_text:
                     return
-                result.errors.append(
-                    PageError(
-                        error_type=ErrorType.CONSOLE_WARNING,
-                        message=f"Request failed: {failure_text} - {url}",
-                        source=url,
-                        line_number=0,
-                    )
-                )
+                record(ErrorType.CONSOLE_WARNING, f"Request failed: {failure_text} - {url}", url)
 
             page.on("requestfailed", on_request_failed)
 
@@ -587,15 +554,10 @@ class Scanner:
                 if dcl_ms > 0:
                     result.dom_content_loaded_ms = dcl_ms
 
-            # Doubletten entfernen: gleiche (error_type, message, source) nur einmal
-            seen = set()
-            unique_errors = []
-            for error in result.errors:
-                key = (error.error_type, error.message, error.source)
-                if key not in seen:
-                    seen.add(key)
-                    unique_errors.append(error)
-            result.errors = unique_errors
+            if dropped:
+                log(
+                    f"  [yellow]{t('scanner.messages_capped', max=self.MAX_MESSAGES_PER_PAGE, count=dropped, url=markup_safe(result.url))}[/yellow]"
+                )
 
             if result.has_errors:
                 result.status = PageStatus.ERROR
@@ -807,7 +769,7 @@ class Scanner:
             await page.wait_for_timeout(1000)
 
         except Exception as e:
-            log(f"    [dim]{t('scanner.lazy_loading_failed', error=e)}[/dim]")
+            log(f"    [dim]{t('scanner.lazy_loading_failed', error=markup_safe(e))}[/dim]")
 
     async def _launch_browser(self) -> Browser:
         """Startet den Browser (System-Chrome bevorzugt, Chromium als Fallback).
@@ -821,7 +783,6 @@ class Scanner:
         launch_args = [
             "--disable-gpu",
             "--disable-dev-shm-usage",
-            "--no-sandbox",
         ]
 
         # Playwright-Chromium liest Proxy NICHT aus den Umgebungsvariablen -
@@ -834,6 +795,7 @@ class Scanner:
                 channel="chrome",
                 headless=self.headless,
                 args=launch_args,
+                chromium_sandbox=sandbox_enabled(),
                 proxy=proxy,
             )
         except Exception:
@@ -843,6 +805,7 @@ class Scanner:
         return await self._playwright.chromium.launch(
             headless=self.headless,
             args=launch_args,
+            chromium_sandbox=sandbox_enabled(),
             proxy=proxy,
         )
 

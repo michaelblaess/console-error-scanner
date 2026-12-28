@@ -160,7 +160,7 @@ CLI flags override the persisted settings for the current run. Everything except
 | `--filter` | `-f` | | Scan only URLs containing TEXT |
 | `--console-level` | | settings (warn) | error, warn, all |
 | `--user-agent` | | Chrome 131 | Custom user-agent string |
-| `--cookie` | | | Set cookie (NAME=VALUE), can be used multiple times |
+| `--cookie` | | | Set cookie (NAME=VALUE), can be used multiple times. Only sent to the host of the entered URL |
 | `--whitelist` | `-w` | settings | Path to the whitelist JSON (ignore known errors) |
 | `--no-consent` | | false | Do NOT accept cookie consent (banner is only hidden) |
 | `--no-scroll` | | false | Do not scroll the page (no lazy-loading trigger) |

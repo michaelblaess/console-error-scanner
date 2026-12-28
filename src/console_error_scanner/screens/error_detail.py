@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import unquote
 
-from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -14,6 +14,7 @@ from textual.widgets import Button, Static
 
 from ..i18n import t
 from ..models.scan_result import ErrorType, ScanResult
+from ..text_safety import clean_text, link_text
 
 _TYPE_LABELS: dict[ErrorType, str] = {
     ErrorType.CONSOLE_ERROR: "CONSOLE",
@@ -92,69 +93,68 @@ class ErrorDetailScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(t("error_detail_screen.title", url=self._result.url), id="detail-title")
+            yield Static(
+                clean_text(t("error_detail_screen.title", url=self._result.url)), id="detail-title", markup=False
+            )
             with VerticalScroll(id="detail-scroll"):
-                yield Static(self._build_markup(), id="detail-content", markup=True)
+                yield Static(self._build_content(), id="detail-content")
             with Horizontal(id="detail-buttons"):
                 yield Button(t("binding.close"), variant="primary", id="detail-close")
 
-    def _link(self, text: str, target: str) -> str:
-        """Erzeugt ein Hover-klickbares Markup-Snippet (ueber ClickableLinksMixin)."""
-        link_markup = getattr(self.app, "link_markup", None)
-        if callable(link_markup):
-            return link_markup(escape_markup(text), target)
-        return escape_markup(text)
+    def _build_content(self) -> Text:
+        """Erstellt den Detail-Inhalt mit Hover-Links.
 
-    def _build_markup(self) -> str:
-        """Erstellt den Detail-Inhalt als Rich-Markup-String mit Hover-Links."""
+        Bewusst als ``Text`` und nicht als Markup-String: Meldungen und URLs
+        stammen von der gescannten Seite.
+        """
         result = self._result
-        parts: list[str] = []
+        text = Text()
 
-        parts.append(f"[bold]URL:[/] {self._link(result.url, result.url)}")
-        parts.append(escape_markup(t("error_detail_screen.http_status", code=result.http_status_code)))
-        parts.append(escape_markup(t("error_detail_screen.load_time", time=result.load_time_ms)))
-        parts.append(escape_markup(t("error_detail_screen.retries", count=result.retry_count)))
+        text.append("URL:", style="bold")
+        text.append(" ")
+        text.append_text(link_text(self.app, result.url, result.url))
         ignored_info = f", {result.ignored_count} ignored" if result.ignored_count > 0 else ""
-        parts.append(
-            escape_markup(t("error_detail_screen.total_errors", total=result.total_error_count, ignored=ignored_info))
-        )
-        parts.append("")
+        for line in (
+            t("error_detail_screen.http_status", code=result.http_status_code),
+            t("error_detail_screen.load_time", time=result.load_time_ms),
+            t("error_detail_screen.retries", count=result.retry_count),
+            t("error_detail_screen.total_errors", total=result.total_error_count, ignored=ignored_info),
+        ):
+            text.append(f"\n{line}")
+        text.append("\n\n")
 
         active_errors = [e for e in result.errors if not e.whitelisted]
         ignored_errors = [e for e in result.errors if e.whitelisted]
 
         if not active_errors and not ignored_errors:
-            parts.append(f"[green]{escape_markup(t('error_detail_screen.no_errors'))}[/]")
-            return "\n".join(parts)
+            text.append(t("error_detail_screen.no_errors"), style="green")
+            return text
 
         for error in active_errors:
-            style = _TYPE_STYLES.get(error.error_type, "")
             label = _TYPE_LABELS.get(error.error_type, "?")
-            tag = f"[{style}]\\[{label}][/]" if style else f"\\[{label}]"
+            text.append(f"[{label}]", style=_TYPE_STYLES.get(error.error_type, ""))
             # URLs in der Meldung sind oft percent-encoded - fuer die Anzeige
             # dekodieren (%2F -> /, %3A -> :), spart Platz und ist lesbarer.
-            parts.append(f"{tag} {escape_markup(unquote(error.message))}")
+            # Danach saeubern: aus %1B wird dabei ein echtes ESC.
+            text.append(f" {clean_text(unquote(error.message))}\n")
             if error.source:
                 source = error.source
                 if error.line_number:
                     source += f":{error.line_number}"
-                parts.append(
-                    f"[dim]{escape_markup(t('error_detail_screen.source', source=''))}[/]"
-                    f"{self._link(unquote(source), error.source)}"
-                )
-            parts.append("")
+                text.append(t("error_detail_screen.source", source=""), style="dim")
+                text.append_text(link_text(self.app, unquote(source), error.source))
+                text.append("\n")
+            text.append("\n")
 
         if ignored_errors:
-            parts.append(
-                f"[dim underline]{escape_markup(t('error_detail_screen.whitelist_hits', count=len(ignored_errors)))}[/]"
-            )
-            parts.append("")
+            text.append(t("error_detail_screen.whitelist_hits", count=len(ignored_errors)), style="dim underline")
+            text.append("\n\n")
             for error in ignored_errors:
                 label = _TYPE_LABELS.get(error.error_type, "?")
-                parts.append(f"[dim]\\[{label}] {escape_markup(unquote(error.message))}[/]")
-                parts.append("")
+                text.append(f"[{label}] {clean_text(unquote(error.message))}\n\n", style="dim")
 
-        return "\n".join(parts)
+        text.rstrip()
+        return text
 
     @on(Button.Pressed, "#detail-close")
     def _on_close_button(self) -> None:

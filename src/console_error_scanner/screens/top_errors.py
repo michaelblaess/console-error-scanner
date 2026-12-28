@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 
-from rich.markup import escape as escape_markup
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -16,6 +15,7 @@ from textual.widgets import Button, Static
 
 from ..i18n import t
 from ..models.scan_result import ErrorType, ScanResult
+from ..text_safety import clean_text, link_text
 
 # Maximale Laenge fuer Fehlermeldungen in der Anzeige
 MAX_MSG_LEN = 80
@@ -84,13 +84,9 @@ class TopErrorsScreen(ModalScreen):
                 Die vollstaendige URL, die beim Klick geoeffnet wird.
 
         Returns:
-            Ein ``Text`` mit ``@click``-Meta - oder unverlinkt, falls die App
-            keinen ``link_markup``-Helfer bereitstellt.
+            Ein ``Text`` mit ``@click``-Meta - oder unverlinkt.
         """
-        link_fn = getattr(self.app, "link_markup", None)
-        if callable(link_fn):
-            return Text.from_markup(link_fn(escape_markup(display), target))
-        return Text(display)
+        return link_text(self.app, display, target)
 
     def compose(self) -> ComposeResult:
         """Erstellt das Modal-Layout."""
@@ -242,7 +238,7 @@ def _normalize_message(msg: str) -> str:
         return t("top_errors.empty")
 
     # Erste Zeile nehmen
-    first_line = msg.split("\n")[0].strip()
+    first_line = clean_text(msg).split("\n")[0].strip()
 
     # Sehr lange Meldungen kuerzen
     if len(first_line) > 120:

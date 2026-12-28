@@ -18,13 +18,14 @@ from textual.widgets import Button, Static
 
 from ..i18n import t
 from ..models.scan_result import ScanResult, format_page_size
+from ..text_safety import clean_text
 from ..widgets.bar_chart import render_bars
 
 
 def _short_name(url: str) -> str:
     """Kuerzt eine URL auf den Dateinamen (ohne Query), max. 48 Zeichen."""
     path = urlparse(url).path
-    name = unquote(path.rsplit("/", 1)[-1]) or path or url
+    name = clean_text(unquote(path.rsplit("/", 1)[-1]) or path or url)
     return name if len(name) <= 48 else name[:47] + "…"
 
 
@@ -88,7 +89,7 @@ class DietAdvisorScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(t("diet.title", url=self._result.url), id="diet-title")
+            yield Static(clean_text(t("diet.title", url=self._result.url)), id="diet-title", markup=False)
             with VerticalScroll(id="diet-scroll"):
                 yield Static(self._build_content(), id="diet-content")
             with Horizontal(id="diet-buttons"):

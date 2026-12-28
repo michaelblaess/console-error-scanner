@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 from .. import __version__
 from ..i18n import t
 from ..models.scan_result import ScanResult, ScanSummary, format_page_size
+from ..text_safety import clean_text, is_web_url
 from .site_score import compute_site_score
 
 
@@ -82,8 +85,8 @@ class Reporter:
         lines: list[str] = []
         for r in results:
             http = str(r.http_status_code) if r.http_status_code else "-"
-            lines.append(f"{r.status_icon} {r.url} (HTTP {http})")
-            for detail in Reporter._error_details(r):
+            lines.append(f"{r.status_icon} {clean_text(r.url)} (HTTP {http})")
+            for detail in Reporter._error_details(r, clean_text):
                 lines.append(f"    {detail}")
         return "\n".join(lines)
 
@@ -144,7 +147,7 @@ class Reporter:
 
                     source_info = ""
                     if e.source:
-                        source_info = f" <span class='source'>({e.source}"
+                        source_info = f" <span class='source'>({_html_escape(e.source)}"
                         if e.line_number:
                             source_info += f":{e.line_number}"
                         source_info += ")</span>"
@@ -182,7 +185,7 @@ class Reporter:
                 f"<tr class='{status_class}'>"
                 f"<td>{idx}</td>"
                 f"<td class='status-cell'>{r.status_icon}</td>"
-                f"<td><a href='{_html_escape(r.url)}' target='_blank'>{_html_escape(r.url)}</a></td>"
+                f"<td>{_html_link(r.url)}</td>"
                 f"<td>{r.http_status_code}</td>"
                 f"<td>{_fmt_ms(r.load_time_ms)}</td>"
                 f"<td>{_fmt_ms(r.dom_content_loaded_ms)}</td>"
@@ -205,6 +208,7 @@ class Reporter:
 <html lang="de">
 <head>
     <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Console Error Scanner Report - {timestamp}</title>
     <style>
@@ -396,13 +400,14 @@ class Reporter:
         lines = [t("jira.header")]
         for r in errors:
             http_code = str(r.http_status_code) if r.http_status_code else "-"
-            details = Reporter._error_details(r)
+            details = Reporter._error_details(r, _wiki_escape)
             # Details mit \\ als Zellen-Umbruch (Wiki-Markup) - vorab joinen,
             # damit kein Backslash in der f-String-Expression steht.
             detail_str = " \\\\ ".join(details) if details else "-"
             # URL als klickbaren JIRA-Link formatieren.
+            url_cell = f"[{_wiki_url(r.url)}]" if is_web_url(r.url) else _wiki_escape(r.url)
             lines.append(
-                f"|[{r.url}]|{http_code}|{r.status_icon}|{r.console_error_count}|"
+                f"|{url_cell}|{http_code}|{r.status_icon}|{r.console_error_count}|"
                 f"{r.http_404_count}|{r.http_4xx_count}|{r.http_5xx_count}|{detail_str}|"
             )
         return "\n".join(lines)
@@ -427,7 +432,7 @@ class Reporter:
         ]
         for r in errors:
             http_code = str(r.http_status_code) if r.http_status_code else "-"
-            details = [Reporter._md_cell(d) for d in Reporter._error_details(r)]
+            details = Reporter._error_details(r, Reporter._md_cell)
             cells = [
                 Reporter._md_cell(r.url),
                 http_code,
@@ -442,12 +447,14 @@ class Reporter:
         return "\n".join(lines)
 
     @staticmethod
-    def _error_details(result: ScanResult) -> list[str]:
+    def _error_details(result: ScanResult, escape: Callable[[str], str]) -> list[str]:
         """Liefert die aktiven (nicht-whitelisted) Fehler einer Seite als Texte.
 
         Args:
             result:
                 Das Scan-Ergebnis einer Seite.
+            escape:
+                Entschaerft Meldung und Quelle fuer das Zielformat.
 
         Returns:
             Liste aus "[TYP] Meldung (Quelle:Zeile)"-Strings.
@@ -466,13 +473,13 @@ class Reporter:
             tag = labels.get(e.error_type.value, e.error_type.value)
             source = ""
             if e.source:
-                source = f" ({e.source}{f':{e.line_number}' if e.line_number else ''})"
-            details.append(f"[{tag}] {e.message}{source}")
+                source = f" ({escape(e.source)}{f':{e.line_number}' if e.line_number else ''})"
+            details.append(f"[{tag}] {escape(e.message)}{source}")
         return details
 
     @staticmethod
     def _md_cell(text: str) -> str:
-        """Escapt Pipe und Zeilenumbrueche fuer eine Markdown-Tabellenzelle.
+        """Escapt Sonderzeichen und Zeilenumbrueche fuer eine Markdown-Tabellenzelle.
 
         Args:
             text:
@@ -481,7 +488,7 @@ class Reporter:
         Returns:
             Fuer eine GFM-Tabellenzelle sicherer Text.
         """
-        return text.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
+        return re.sub(r"([\\`*|\[\]<>])", r"\\\1", clean_text(text)).replace("\n", "<br>")
 
 
 def _score_class(score: int) -> str:
@@ -524,7 +531,7 @@ def _top_list_html(title: str, entries: list[tuple[str, str, int]]) -> str:
             f"<div class='top-row'>"
             f"<span class='top-val'>{_html_escape(value_str)}</span>"
             f"<div class='top-bar'><div class='top-fill' style='width:{pct}%'></div></div>"
-            f"<a class='top-url' href='{_html_escape(url)}' target='_blank'>{_html_escape(url)}</a>"
+            f"{_html_link(url, 'top-url')}"
             f"</div>"
         )
     return f"<section class='top-section'><h2>{_html_escape(title)}</h2>{''.join(rows)}</section>"
@@ -541,6 +548,45 @@ def _fmt_ms(ms: int) -> str:
         z.B. "1500ms" oder "-" bei 0.
     """
     return f"{ms}ms" if ms > 0 else "-"
+
+
+def _wiki_escape(text: str) -> str:
+    """Entschaerft Fremdtext fuer Jira-Wiki-Markup (Links, Bilder, Makros, Zellen).
+
+    Args:
+        text:
+            Roher Text.
+
+    Returns:
+        Einzeiliger Text, Zeilenumbrueche als Wiki-Umbruch.
+    """
+    # Backslash als Entity: doppelt geschrieben waere er ein Zeilenumbruch.
+    escaped = clean_text(text).replace("\\", "&#92;")
+    escaped = re.sub(r"([\[\]{}|!])", r"\\\1", escaped)
+    return escaped.replace("\n", " \\\\ ")
+
+
+def _wiki_url(url: str) -> str:
+    """Kodiert Zeichen, die einen Wiki-Link beenden oder umdeuten wuerden."""
+    return re.sub(r"[\[\]{}|!\\\s]", lambda m: f"%{ord(m[0]):02X}", url)
+
+
+def _html_link(url: str, css_class: str = "") -> str:
+    """Baut einen Link fuer den Report - nur http(s), sonst reiner Text.
+
+    Args:
+        url:
+            Ziel und zugleich sichtbarer Text.
+        css_class:
+            Optionale CSS-Klasse.
+
+    Returns:
+        HTML-Fragment.
+    """
+    css = f" class='{css_class}'" if css_class else ""
+    if not is_web_url(url):
+        return f"<span{css}>{_html_escape(url)}</span>"
+    return f"<a{css} href='{_html_escape(url)}' target='_blank' rel='noopener noreferrer'>{_html_escape(url)}</a>"
 
 
 def _html_escape(text: str) -> str:

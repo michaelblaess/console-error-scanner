@@ -24,6 +24,9 @@ from pathlib import Path
 
 from playwright.async_api import Browser, Page, Playwright, async_playwright
 
+from ..text_safety import is_web_url
+from .chromium import sandbox_enabled
+
 # Typ fuer den optionalen Fortschritts-Callback. Bekommt einen semantischen
 # Phasen-Schluessel ("navigate", "consent", "render", "capture"), den die UI
 # uebersetzt und live anzeigt.
@@ -54,9 +57,7 @@ class PreviewService:
         # Optionaler Corporate-Proxy (Zscaler) fuer den Sidecar-Browser.
         self._proxy = proxy.strip()
 
-    async def capture(
-        self, url: str, validator: str = "", on_phase: PhaseCallback | None = None
-    ) -> bytes | None:
+    async def capture(self, url: str, validator: str = "", on_phase: PhaseCallback | None = None) -> bytes | None:
         """Liefert einen PNG-Screenshot der Seite (aus Cache, wenn frisch).
 
         Args:
@@ -72,6 +73,9 @@ class PreviewService:
         Returns:
             PNG-Bilddaten oder None, wenn der Screenshot fehlschlaegt.
         """
+        if not is_web_url(url):
+            return None
+
         cached = self._mem.get(url)
         if cached is not None and self._mem_fresh(cached[0], validator):
             return cached[1]
@@ -274,7 +278,8 @@ class PreviewService:
             self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(
                 headless=True,
-                args=["--disable-gpu", "--disable-dev-shm-usage", "--no-sandbox"],
+                args=["--disable-gpu", "--disable-dev-shm-usage"],
+                chromium_sandbox=sandbox_enabled(),
                 proxy={"server": self._proxy} if self._proxy else None,
             )
         return self._browser

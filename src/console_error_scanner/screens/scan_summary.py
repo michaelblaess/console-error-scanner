@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from urllib.parse import unquote, urlparse
 
-from rich.markup import escape as escape_markup
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -21,6 +20,7 @@ from textual.widgets import Button, Static
 from ..i18n import t
 from ..models.scan_result import format_page_size
 from ..services.site_score import SiteScore
+from ..text_safety import clean_text, link_text
 from ..widgets.bar_chart import render_bars
 
 
@@ -36,7 +36,7 @@ def _score_style(score: int) -> str:
 def _short_url(url: str) -> str:
     """Kuerzt eine URL auf Pfad (ohne Host), max. 52 Zeichen."""
     parsed = urlparse(url)
-    path = unquote(parsed.path) or "/"
+    path = clean_text(unquote(parsed.path)) or "/"
     return path if len(path) <= 52 else path[:51] + "…"
 
 
@@ -59,7 +59,8 @@ class _SummaryContent(Static):
         # abziehen, um auf den Textzeilen-Index zu kommen.
         pad_top = self.styles.padding.top if self.styles.padding else 0
         url = self.line_urls.get(event.offset.y - pad_top)
-        self.tooltip = url or None
+        # Als Text: einen String wuerde Textual als Markup auswerten
+        self.tooltip = Text(clean_text(url)) if url else None
 
 
 class ScanSummaryScreen(ModalScreen[None]):
@@ -151,13 +152,9 @@ class ScanSummaryScreen(ModalScreen[None]):
                 Die vollstaendige URL, die beim Klick geoeffnet wird.
 
         Returns:
-            Ein ``Text`` mit ``@click``-Meta - oder unverlinkt (dim), falls die
-            App keinen ``link_markup``-Helfer bereitstellt.
+            Ein ``Text`` mit ``@click``-Meta - oder unverlinkt (dim).
         """
-        link_fn = getattr(self.app, "link_markup", None)
-        if callable(link_fn):
-            return Text.from_markup(link_fn(escape_markup(display), target))
-        return Text(display, style="dim")
+        return link_text(self.app, display, target, style="dim")
 
     def _build_content(self) -> Text:
         s = self._score

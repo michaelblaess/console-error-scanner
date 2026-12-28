@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections.abc import Sequence
 from urllib.parse import quote, urlparse, urlunparse
 
 from rich.console import Group
@@ -28,6 +29,7 @@ from textual.widgets import Static
 
 from ..i18n import t
 from ..models.scan_result import ErrorType, PageStatus, ScanResult, format_page_size
+from ..text_safety import clean_text, link_text
 
 
 def _sanitize_url(url: str) -> str:
@@ -125,29 +127,18 @@ class StatsPanel(VerticalScroll):
 
     # --- Helper -------------------------------------------------------------
 
-    def _link(self, text: str, target: str) -> str:
-        link_fn = getattr(self.app, "link_markup", None)
-        if callable(link_fn):
-            return link_fn(escape_markup(text), target)
-        return escape_markup(text)
-
     def _detail_value(self, value: str, value_style: str = "", link_url: str = "") -> Text:
         """Wert-Renderable einer Detail-Zeile mit fold-Umbruch und Hover-Link."""
         if link_url:
-            link_fn = getattr(self.app, "link_markup", None)
-            if callable(link_fn):
-                sub = Text.from_markup(link_fn(value, link_url), overflow="fold")
-                if value_style:
-                    sub.stylize(value_style)
-                return sub
-            style = f"{value_style} link {link_url}".strip()
-            return Text(value, style=style, overflow="fold")
-        if value_style:
-            return Text(value, style=value_style, overflow="fold")
-        return Text(value, overflow="fold")
+            sub = link_text(self.app, value, link_url)
+            sub.overflow = "fold"
+            if value_style:
+                sub.stylize(value_style)
+            return sub
+        return Text(clean_text(value), style=value_style, overflow="fold")
 
     @staticmethod
-    def _kv_table(rows: list[tuple[str, Text]]) -> Table:
+    def _kv_table(rows: Sequence[tuple[str | Text, Text]]) -> Table:
         """2-spaltiges Grid (Label | Wert) mit Hanging-Indent."""
         grid = Table.grid(expand=True, padding=(0, 1))
         grid.add_column(no_wrap=True, style="dim", justify="left")
@@ -216,7 +207,8 @@ class StatsPanel(VerticalScroll):
             f"[@click=app.toggle_stats_headers] {arrow} {escape_markup(t('detail.http_heading'))} ({count}) [/]"
         )
         if expanded:
-            body: list = [self._kv_table([(n, self._detail_value(v)) for n, v in result.response_headers.items()])]
+            rows = [(Text(clean_text(n)), self._detail_value(v)) for n, v in result.response_headers.items()]
+            body: list = [self._kv_table(rows)]
         else:
             body = [Text(t("detail.http_collapsed_hint", count=count), style="dim italic")]
         return Panel(
@@ -277,7 +269,7 @@ class StatsPanel(VerticalScroll):
         body: list = []
         for idx, error in enumerate(ignored, 1):
             label = type_labels.get(error.error_type, error.error_type.value)
-            msg = error.message
+            msg = clean_text(error.message)
             if len(msg) > 100:
                 msg = msg[:97] + "..."
             line = Text(overflow="fold")
@@ -306,7 +298,7 @@ class StatsPanel(VerticalScroll):
 
     def _render_error_entry(self, idx: int, error, accent: str) -> Text:
         """Rendert einen Error/Warning-Eintrag mit Message + Stack + Quelle."""
-        msg_lines = error.message.split("\n") if error.message else [t("detail.no_text")]
+        msg_lines = clean_text(error.message).split("\n") if error.message else [t("detail.no_text")]
         first_line = msg_lines[0]
         if len(first_line) > 120:
             first_line = first_line[:117] + "..."
@@ -332,13 +324,9 @@ class StatsPanel(VerticalScroll):
             line.append("\n       ")
             line.append(t("detail.source").strip())
             line.append(" ")
-            link_fn = getattr(self.app, "link_markup", None)
-            if callable(link_fn):
-                link_text = Text.from_markup(link_fn(source, error.source))
-                link_text.stylize("dim cyan")
-                line.append_text(link_text)
-            else:
-                line.append(source, style=f"dim cyan link {error.source}")
+            source_text = link_text(self.app, source, error.source)
+            source_text.stylize("dim cyan")
+            line.append_text(source_text)
         return line
 
     # --- Public API ---------------------------------------------------------

@@ -161,7 +161,7 @@ CLI-Flags überschreiben die persistierten Einstellungen für den aktuellen Lauf
 | `--filter` | `-f` | | Nur URLs scannen die TEXT enthalten |
 | `--console-level` | | Settings (warn) | error, warn, all |
 | `--user-agent` | | Chrome 131 | Custom User-Agent String |
-| `--cookie` | | | Cookie setzen (NAME=VALUE), mehrfach verwendbar |
+| `--cookie` | | | Cookie setzen (NAME=VALUE), mehrfach verwendbar. Geht nur an den Host der eingegebenen URL |
 | `--whitelist` | `-w` | Settings | Pfad zur Whitelist-JSON (bekannte Fehler ignorieren) |
 | `--no-consent` | | false | Cookie-Consent NICHT akzeptieren (Banner wird nur versteckt) |
 | `--no-scroll` | | false | Seite nicht scrollen (kein Lazy-Loading-Trigger) |

@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .settings import write_private_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,10 +35,11 @@ class HistoryEntry:
         console_level: Console-Level (error/warn/all).
         url_filter: URL-Filter (Teilstring).
         user_agent: Custom User-Agent oder leer.
-        cookies: Liste der Cookies als Dicts.
+        cookies: Liste der Cookies als Dicts. Gespeichert werden nur die Namen.
         whitelist_path: Pfad zur Whitelist-JSON oder leer.
         accept_consent: True=Consent akzeptieren, False=nur Banner verstecken.
         trigger_lazy_load: True=Seite scrollen fuer Lazy-Loading.
+        target_url: Vom Anwender eingegebene URL (Host fuer die Cookies).
     """
 
     sitemap_url: str
@@ -51,6 +54,7 @@ class HistoryEntry:
     whitelist_path: str = ""
     accept_consent: bool = True
     trigger_lazy_load: bool = True
+    target_url: str = ""
 
     def to_dict(self) -> dict:
         """Konvertiert den Eintrag in ein Dictionary fuer JSON.
@@ -67,10 +71,12 @@ class HistoryEntry:
             "console_level": self.console_level,
             "url_filter": self.url_filter,
             "user_agent": self.user_agent,
-            "cookies": self.cookies,
+            # Werte bleiben draussen - sie gelten nur fuer den aktuellen Lauf
+            "cookies": _cookie_names(self.cookies),
             "whitelist_path": self.whitelist_path,
             "accept_consent": self.accept_consent,
             "trigger_lazy_load": self.trigger_lazy_load,
+            "target_url": self.target_url,
         }
 
     @staticmethod
@@ -96,6 +102,7 @@ class HistoryEntry:
             whitelist_path=data.get("whitelist_path", ""),
             accept_consent=data.get("accept_consent", True),
             trigger_lazy_load=data.get("trigger_lazy_load", True),
+            target_url=data.get("target_url", ""),
         )
 
     def display_label(self) -> str:
@@ -137,6 +144,11 @@ class HistoryEntry:
             parts.append("--no-scroll")
 
         return " | ".join(parts)
+
+
+def _cookie_names(cookies: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Reduziert Cookies auf ihre Namen."""
+    return [{"name": c.get("name", "?")} for c in cookies]
 
 
 class History:
@@ -184,10 +196,7 @@ class History:
         try:
             History.HISTORY_DIR.mkdir(parents=True, exist_ok=True)
             data = [entry.to_dict() for entry in entries]
-            History.HISTORY_FILE.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            write_private_text(History.HISTORY_FILE, json.dumps(data, indent=2, ensure_ascii=False))
         except Exception as exc:
             logger.warning("History konnte nicht gespeichert werden: %s", exc)
 

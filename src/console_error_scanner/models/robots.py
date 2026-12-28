@@ -11,14 +11,48 @@ einem eigenen Bot-Namen auf.
 
 from __future__ import annotations
 
-import re
+from dataclasses import dataclass
 from urllib.parse import urlparse, urlunparse
 
 import httpx
 
+from .cookies import client_cookie_options
+from .fetch import MAX_ROBOTS_BYTES, fetch_limited
 
-def _compile_pattern(pattern: str) -> re.Pattern[str]:
-    """Uebersetzt ein robots-Pfadmuster in eine Regex.
+
+@dataclass(frozen=True)
+class _PathPattern:
+    """Pfadmuster, an den Sternen zerlegt.
+
+    Bewusst keine Regex: viele Sterne fuehren dort zu Backtracking, und eine
+    kleine robots.txt koennte die Anwendung einfrieren.
+    """
+
+    parts: tuple[str, ...]
+    anchored_end: bool
+
+    def matches(self, path: str) -> bool:
+        """Prueft den Pfad ab seinem Anfang."""
+        first, *rest = self.parts
+        if not path.startswith(first):
+            return False
+        position = len(first)
+        if not self.anchored_end:
+            last = ""
+        elif rest:
+            last = rest.pop()
+        else:
+            return path == first
+        for part in rest:
+            found = path.find(part, position)
+            if found < 0:
+                return False
+            position = found + len(part)
+        return len(path) - len(last) >= position and path.endswith(last)
+
+
+def _compile_pattern(pattern: str) -> _PathPattern:
+    """Zerlegt ein robots-Pfadmuster.
 
     Der Standard (RFC 9309) kennt zwei Sonderzeichen: `*` fuer eine beliebige
     Zeichenfolge und `$` am Ende fuer "Pfad endet hier". Ohne diese Behandlung
@@ -30,12 +64,11 @@ def _compile_pattern(pattern: str) -> re.Pattern[str]:
         Pfadmuster aus einer Disallow-/Allow-Zeile.
 
     Returns:
-        Kompilierte Regex, die am Pfadanfang ankert.
+        Zerlegtes Muster, das am Pfadanfang ankert.
     """
     anchored_end = pattern.endswith("$")
     raw = pattern[:-1] if anchored_end else pattern
-    body = "".join(".*" if char == "*" else re.escape(char) for char in raw)
-    return re.compile(f"^{body}$" if anchored_end else f"^{body}")
+    return _PathPattern(tuple(raw.split("*")), anchored_end)
 
 
 class RobotsChecker:
@@ -44,7 +77,7 @@ class RobotsChecker:
     def __init__(self) -> None:
         # (Musterlaenge, kompiliertes Muster, erlaubt) - die Laenge entscheidet,
         # welche Regel bei mehreren Treffern gewinnt (spezifischste zuerst).
-        self._rules: list[tuple[int, re.Pattern[str], bool]] = []
+        self._rules: list[tuple[int, _PathPattern, bool]] = []
         self._loaded = False
 
     async def load(
@@ -53,6 +86,7 @@ class RobotsChecker:
         cookies: list[dict[str, str]] | None = None,
         proxy: str = "",
         client: httpx.AsyncClient | None = None,
+        cookie_target: str = "",
     ) -> None:
         """Laedt die robots.txt zur angegebenen URL.
 
@@ -70,32 +104,38 @@ class RobotsChecker:
             client:
             Optionaler, bereits konfigurierter Client - sonst wird einer
             geoeffnet. Dient vor allem der Testbarkeit ohne Netzwerk.
+            cookie_target:
+            Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
         """
         parsed = urlparse(base_url)
         robots_url = urlunparse((parsed.scheme, parsed.netloc, "/robots.txt", "", "", ""))
 
         try:
             if client is not None:
-                response = await client.get(robots_url)
-                if response.status_code == 200:
-                    self._parse(response.text)
+                await self._fetch(client, robots_url)
             else:
-                jar = httpx.Cookies()
-                for cookie in cookies or []:
-                    jar.set(cookie["name"], cookie["value"])
                 async with httpx.AsyncClient(
                     timeout=10.0,
                     follow_redirects=True,
                     verify=False,
-                    cookies=jar,
                     proxy=proxy.strip() or None,
+                    **client_cookie_options(cookies, cookie_target),
                 ) as own_client:
-                    response = await own_client.get(robots_url)
-                    if response.status_code == 200:
-                        self._parse(response.text)
+                    await self._fetch(own_client, robots_url)
         except Exception:  # noqa: BLE001 - robots.txt ist optional
             pass
         self._loaded = True
+
+    async def _fetch(self, client: httpx.AsyncClient, robots_url: str) -> None:
+        """Holt die robots.txt und wertet sie bei Status 200 aus."""
+        response = await fetch_limited(client, robots_url, MAX_ROBOTS_BYTES, truncate=True)
+        if response.status_code != 200:
+            return
+        text = response.text
+        if len(response.content) >= MAX_ROBOTS_BYTES:
+            # Die letzte Zeile ist abgeschnitten und wuerde zu viel sperren.
+            text = text.rpartition("\n")[0]
+        self._parse(text)
 
     def _parse(self, text: str) -> None:
         """Parst Disallow/Allow aus dem `User-agent: *`-Block."""
@@ -141,7 +181,7 @@ class RobotsChecker:
         best_length = -1
         allowed = True
         for length, pattern, rule_allows in self._rules:
-            if not pattern.search(path):
+            if not pattern.matches(path):
                 continue
             if length > best_length or (length == best_length and rule_allows):
                 best_length = length

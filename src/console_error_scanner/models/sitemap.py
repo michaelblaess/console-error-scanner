@@ -9,6 +9,9 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 from ..i18n import t
+from ..text_safety import is_web_url, markup_safe
+from .cookies import client_cookie_options
+from .fetch import MAX_ROBOTS_BYTES, MAX_SITEMAP_BYTES, FetchLimitError, fetch_limited
 
 # Standard-Namespace fuer Sitemaps
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
@@ -59,11 +62,16 @@ class SitemapParser:
         url_filter: str = "",
         cookies: list[dict[str, str]] | None = None,
         proxy: str = "",
+        cookie_target: str = "",
     ) -> None:
         self.sitemap_url = sitemap_url
         self.url_filter = url_filter
         self.cookies = cookies or []
         self.proxy = proxy.strip()
+        # Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
+        self.cookie_target = cookie_target
+        # Anzahl der beim Parsen verworfenen Eintraege (kein http(s)).
+        self.rejected_count = 0
 
     async def parse(self) -> list[str]:
         """Laedt die Sitemap und gibt die enthaltenen URLs zurueck.
@@ -75,7 +83,9 @@ class SitemapParser:
             SitemapError: Wenn die Sitemap nicht geladen oder geparst werden kann.
         """
         xml_content = await self._fetch_sitemap()
-        urls = self._parse_xml(xml_content)
+        entries = self._parse_xml(xml_content)
+        urls = [u for u in entries if is_web_url(u)]
+        self.rejected_count = len(entries) - len(urls)
 
         if self.url_filter:
             filter_lower = self.url_filter.lower()
@@ -99,23 +109,20 @@ class SitemapParser:
         max_retries = 3
         last_error = None
 
-        # Cookies fuer httpx aufbereiten: {"name": "x", "value": "y"} -> httpx.Cookies
-        jar = httpx.Cookies()
-        for c in self.cookies:
-            jar.set(c["name"], c["value"])
-
         for attempt in range(max_retries):
             try:
                 async with httpx.AsyncClient(
                     timeout=30.0,
                     follow_redirects=True,
                     verify=False,
-                    cookies=jar,
                     proxy=self.proxy or None,
+                    **client_cookie_options(self.cookies, self.cookie_target),
                 ) as client:
-                    response = await client.get(self.sitemap_url)
+                    response = await fetch_limited(client, self.sitemap_url, MAX_SITEMAP_BYTES)
                     response.raise_for_status()
                     return response.text
+            except FetchLimitError as e:
+                raise SitemapError(str(e)) from e
             except Exception as e:
                 last_error = e
                 if attempt < max_retries - 1:
@@ -204,6 +211,7 @@ async def discover_sitemap(
     cookies: list[dict[str, str]] | None = None,
     log: callable = None,
     proxy: str = "",
+    cookie_target: str = "",
 ) -> str:
     """Findet die Sitemap-URL fuer eine Domain automatisch.
 
@@ -216,6 +224,8 @@ async def discover_sitemap(
         base_url: Basis-URL der Website (z.B. https://www.example.com).
         cookies: Optionale Cookies fuer authentifizierte Zugriffe.
         log: Optionale Log-Funktion fuer Statusmeldungen.
+        proxy: Optionale Proxy-URL.
+        cookie_target: Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
 
     Returns:
         Die gefundene Sitemap-URL.
@@ -232,31 +242,29 @@ async def discover_sitemap(
     parsed = urlparse(base_url)
     origin = urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
 
-    # Cookies aufbereiten
-    jar = httpx.Cookies()
-    for c in cookies or []:
-        jar.set(c["name"], c["value"])
-
     async with httpx.AsyncClient(
         timeout=15.0,
         follow_redirects=True,
         verify=False,
-        cookies=jar,
         proxy=(proxy or "").strip() or None,
+        **client_cookie_options(cookies, cookie_target),
     ) as client:
         # Phase 1: robots.txt nach Sitemap-Eintraegen durchsuchen
         robots_url = f"{origin}/robots.txt"
-        log(f"    {t('sitemap.discovery_robots_search', url=robots_url)}")
+        log(f"    {t('sitemap.discovery_robots_search', url=markup_safe(robots_url))}")
         try:
-            response = await client.get(robots_url)
+            response = await fetch_limited(client, robots_url, MAX_ROBOTS_BYTES, truncate=True)
             if response.status_code == 200:
-                sitemap_urls = _parse_robots_sitemaps(response.text)
+                entries = _parse_robots_sitemaps(response.text)
+                sitemap_urls = [u for u in entries if is_web_url(u)]
+                if len(sitemap_urls) < len(entries):
+                    log(f"    {t('log.urls_rejected', count=len(entries) - len(sitemap_urls))}")
                 for sitemap_url in sitemap_urls:
-                    log(f"    {t('sitemap.discovery_robots_entry', url=sitemap_url)}")
+                    log(f"    {t('sitemap.discovery_robots_entry', url=markup_safe(sitemap_url))}")
                     if await _is_valid_sitemap(client, sitemap_url):
-                        log(f"    [green]{t('sitemap.discovery_found', url=sitemap_url)}[/green]")
+                        log(f"    [green]{t('sitemap.discovery_found', url=markup_safe(sitemap_url))}[/green]")
                         return sitemap_url
-                    log(f"    {t('sitemap.discovery_unreachable', url=sitemap_url)}")
+                    log(f"    {t('sitemap.discovery_unreachable', url=markup_safe(sitemap_url))}")
         except Exception:
             log(f"    {t('sitemap.discovery_robots_unreachable')}")
 
@@ -264,9 +272,9 @@ async def discover_sitemap(
         log(f"    {t('sitemap.discovery_trying_paths')}")
         for path in _COMMON_SITEMAP_PATHS:
             candidate = f"{origin}{path}"
-            log(f"    {t('sitemap.discovery_testing', url=candidate)}")
+            log(f"    {t('sitemap.discovery_testing', url=markup_safe(candidate))}")
             if await _is_valid_sitemap(client, candidate):
-                log(f"    [green]{t('sitemap.discovery_found', url=candidate)}[/green]")
+                log(f"    [green]{t('sitemap.discovery_found', url=markup_safe(candidate))}[/green]")
                 return candidate
 
     raise SitemapError(
@@ -317,7 +325,7 @@ async def _is_valid_sitemap(client: httpx.AsyncClient, url: str) -> bool:
                 return True
             # Manche Server liefern keinen korrekten Content-Type bei HEAD,
             # deshalb GET als Fallback mit wenig Daten
-            response = await client.get(url, headers={"Range": "bytes=0-512"})
+            response = await fetch_limited(client, url, 513, truncate=True, headers={"Range": "bytes=0-512"})
             if response.status_code in (200, 206):
                 text = response.text[:512]
                 return "<?xml" in text or "<urlset" in text or "<sitemapindex" in text

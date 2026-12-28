@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,6 +58,20 @@ SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 # Absturzberichte landen neben den Einstellungen. Angehaengt, nicht ersetzt -
 # so bleibt auch ein frueherer Absturz nachvollziehbar.
 CRASH_LOG_NAME = "last-crash.txt"
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Schreibt eine Datei, die unter POSIX nur der Eigentuemer lesen darf.
+
+    Args:
+        path: Zieldatei, das Verzeichnis muss existieren.
+        text: Inhalt (UTF-8).
+    """
+    if os.name == "posix":
+        # Rechte VOR dem Schreiben setzen, auch bei einer Datei aus dem Bestand
+        path.touch(mode=0o600)
+        path.chmod(0o600)
+    path.write_text(text, encoding="utf-8")
 
 
 @dataclass
@@ -195,10 +210,7 @@ class Settings:
         """Speichert die Einstellungen in die JSON-Datei."""
         try:
             SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-            SETTINGS_FILE.write_text(
-                json.dumps(self.to_dict(), indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            write_private_text(SETTINGS_FILE, json.dumps(self.to_dict(), indent=2, ensure_ascii=False))
         except Exception as exc:
             logger.warning("Settings konnten nicht gespeichert werden: %s", exc)
 

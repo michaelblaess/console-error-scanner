@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -39,6 +39,7 @@ from textual_widgets import (
 
 from . import __author__, __version__, __year__
 from .i18n import current_language, t
+from .models.cookies import cookie_host
 from .models.history import History, HistoryEntry
 from .models.robots import RobotsChecker
 from .models.scan_result import PageStatus, ScanResult, ScanSummary
@@ -47,10 +48,15 @@ from .models.sitemap import SitemapError, SitemapParser, discover_sitemap, is_lo
 from .models.whitelist import Whitelist
 from .services.reporter import Reporter
 from .services.scanner import Scanner
+from .text_safety import clean_text, is_web_url, markup_safe
 from .widgets.preview_panel import PreviewPanel
 from .widgets.results_table import ResultsTable
 from .widgets.stats_panel import StatsPanel
 from .widgets.summary_panel import SummaryHeader
+
+# Ohne Backslash: im Linktext wuerde er ein dahinter maskiertes Tag wieder wirksam
+# machen, direkt vor dem Link wuerde er dessen oeffnendes Tag maskieren.
+_URL_RE = re.compile(r"(?<![=\]\"\\])(https?://[^\s\[\]<>\"'\\]+)")
 
 
 class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
@@ -137,6 +143,9 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
 
         # CLI ueberschreibt Settings; sonst Settings-Default.
         self.sitemap_url = sitemap_url
+        # Die vom Anwender eingegebene Adresse. sitemap_url kann danach auf eine
+        # in robots.txt gefundene fremde Adresse zeigen, die Cookies nicht.
+        self._target_url = sitemap_url
         self.concurrency = concurrency if concurrency is not None else self._settings.concurrency
         self.timeout = timeout if timeout is not None else self._settings.timeout
         self.output_json = output_json
@@ -385,10 +394,10 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         try:
             self._whitelist = Whitelist.load(self.whitelist_path)
             self._write_log(
-                f"[green]{t('log.whitelist_loaded', count=len(self._whitelist), path=self.whitelist_path)}[/green]"
+                f"[green]{t('log.whitelist_loaded', count=len(self._whitelist), path=markup_safe(self.whitelist_path))}[/green]"
             )
         except Exception as e:
-            self._write_log(f"[red]{t('log.whitelist_error', error=e)}[/red]")
+            self._write_log(f"[red]{t('log.whitelist_error', error=markup_safe(e))}[/red]")
             self._whitelist = None
 
     # --- Sitemap-Loader -----------------------------------------------------
@@ -426,42 +435,50 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         self._start_sitemap_loading()
 
         if is_local_file(self.sitemap_url):
-            self._write_log(t("log.loading_local_sitemap", url=self.sitemap_url))
+            self._write_log(t("log.loading_local_sitemap", url=markup_safe(self.sitemap_url)))
         elif not is_sitemap_url(self.sitemap_url):
-            self._write_log(t("log.searching_sitemap", url=self.sitemap_url))
+            self._write_log(t("log.searching_sitemap", url=markup_safe(self.sitemap_url)))
             try:
                 self.sitemap_url = await discover_sitemap(
                     self.sitemap_url,
                     cookies=self.cookies,
                     log=self._write_log,
                     proxy=self.proxy_url,
+                    cookie_target=self._target_url,
                 )
             except SitemapError as e:
                 self._stop_sitemap_loading()
-                self._write_log(f"[red]{t('log.sitemap_error', error=e)}[/red]")
+                self._write_log(f"[red]{t('log.sitemap_error', error=markup_safe(e))}[/red]")
                 self.app.push_screen(_SitemapErrorScreen(t("sitemap_error.sitemap_error", error=e)))
                 return
-            self._write_log(t("log.loading_sitemap_url", url=self.sitemap_url))
+            self._write_log(t("log.loading_sitemap_url", url=markup_safe(self.sitemap_url)))
         else:
-            self._write_log(t("log.loading_sitemap_url", url=self.sitemap_url))
+            self._write_log(t("log.loading_sitemap_url", url=markup_safe(self.sitemap_url)))
 
         try:
             parser = SitemapParser(
-                self.sitemap_url, url_filter=self.url_filter, cookies=self.cookies, proxy=self.proxy_url
+                self.sitemap_url,
+                url_filter=self.url_filter,
+                cookies=self.cookies,
+                proxy=self.proxy_url,
+                cookie_target=self._target_url,
             )
             self._urls = await parser.parse()
         except SitemapError as e:
             self._stop_sitemap_loading()
-            self._write_log(f"[red]{t('log.sitemap_error', error=e)}[/red]")
+            self._write_log(f"[red]{t('log.sitemap_error', error=markup_safe(e))}[/red]")
             self.app.push_screen(_SitemapErrorScreen(t("sitemap_error.sitemap_error", error=e)))
             return
         except Exception as e:
             self._stop_sitemap_loading()
-            self._write_log(f"[red]{t('log.unexpected_error', error=e)}[/red]")
+            self._write_log(f"[red]{t('log.unexpected_error', error=markup_safe(e))}[/red]")
             self.app.push_screen(_SitemapErrorScreen(t("sitemap_error.unexpected_error", error=e)))
             return
 
         self._stop_sitemap_loading()
+
+        if parser.rejected_count:
+            self._write_log(f"[yellow]{t('log.urls_rejected', count=parser.rejected_count)}[/yellow]")
 
         if not self._urls:
             self._write_log(f"[yellow]{t('log.no_urls_in_sitemap')}[/yellow]")
@@ -475,8 +492,13 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         # robots.txt, und wer die Seite ausliefern darf, liefert sie ohnehin mit aus.
         if self.respect_robots and self._urls:
             robots = RobotsChecker()
-            await robots.load(self._urls[0], cookies=self.cookies, proxy=self.proxy_url)
-            allowed = [url for url in self._urls if robots.is_allowed(url)]
+            await robots.load(self._urls[0], cookies=self.cookies, proxy=self.proxy_url, cookie_target=self._target_url)
+            allowed = []
+            for index, url in enumerate(self._urls):
+                if index % 200 == 0:  # Oberflaeche bei grossen Listen bedienbar halten
+                    await asyncio.sleep(0)
+                if robots.is_allowed(url):
+                    allowed.append(url)
             blocked = len(self._urls) - len(allowed)
             if blocked:
                 self._write_log(f"[yellow]{t('log.robots_blocked', blocked=blocked, total=len(self._urls))}[/yellow]")
@@ -489,10 +511,12 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             self.notify(t("notify.no_urls"), severity="warning")
             return
 
+        self._log_cookie_scope()
+
         self._results = [ScanResult(url=url) for url in self._urls]
 
         summary = self.query_one("#summary", SummaryHeader)
-        summary.set_sitemap(self.link_markup(self.sitemap_url, self.sitemap_url), len(self._urls))
+        summary.set_sitemap(self.link_markup(markup_safe(self.sitemap_url), self.sitemap_url), len(self._urls))
 
         table = self.query_one("#results-table", ResultsTable)
         table.load_results(self._results)
@@ -506,6 +530,18 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         # Auto-Scan starten wenn CLI-Reports angefordert
         if self.output_json or self.output_html:
             self.action_start_scan()
+
+    def _log_cookie_scope(self) -> None:
+        """Weist darauf hin, wenn Seiten ohne die Cookies geladen werden."""
+        if not self.cookies:
+            return
+        host = cookie_host(self._target_url)
+        if not host:
+            self._write_log(f"[yellow]{t('log.cookies_no_host')}[/yellow]")
+            return
+        foreign = sum(1 for url in self._urls if cookie_host(url) != host)
+        if foreign:
+            self._write_log(f"[yellow]{t('log.cookies_other_hosts', host=markup_safe(host), count=foreign)}[/yellow]")
 
     # --- Scan ---------------------------------------------------------------
 
@@ -553,7 +589,8 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         if url is None:
             return
         self.sitemap_url = url
-        self.sub_title = url
+        self._target_url = url
+        self.sub_title = clean_text(url)
         self._load_sitemap()
 
     def action_load_sitemap_file(self) -> None:
@@ -582,6 +619,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         if path is None:
             return
         self.sitemap_url = str(path)
+        self._target_url = self.sitemap_url
         self.sub_title = path.name
         self._load_sitemap()
 
@@ -645,6 +683,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                     whitelist_path=self.whitelist_path,
                     accept_consent=self.accept_consent,
                     trigger_lazy_load=self.trigger_lazy_load,
+                    target_url=self._target_url,
                 )
             )
             self._write_log(f"[dim]{t('log.history_updated')}[/dim]")
@@ -660,6 +699,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             trigger_lazy_load=self.trigger_lazy_load,
             proxy=self.proxy_url,
             rate_per_minute=self.rate_per_minute,
+            cookie_target=self._target_url,
         )
 
         def on_result(result: ScanResult) -> None:
@@ -680,8 +720,8 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                 on_progress=on_progress,
             )
         except Exception as e:
-            self._write_log(f"[red]{t('log.sitemap_error', error=e)}[/red]")
-            self.notify(t("notify.scan_error", error=e), severity="error")
+            self._write_log(f"[red]{t('log.sitemap_error', error=markup_safe(e))}[/red]")
+            self.notify(clean_text(t("notify.scan_error", error=e)), severity="error", markup=False)
         finally:
             self._scan_running = False
             self._scanner = None
@@ -894,8 +934,9 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         if choice == "open":
             import webbrowser
 
-            with contextlib.suppress(Exception):
-                webbrowser.open(result.url)
+            if is_web_url(result.url):
+                with contextlib.suppress(Exception):
+                    webbrowser.open(result.url)
         elif choice == "copy_url":
             self.copy_to_clipboard(result.url)
             self.notify(t("ctx.url_copied"))
@@ -964,7 +1005,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
     @staticmethod
     def _wl_short(message: str) -> str:
         """Kuerzt eine Fehlermeldung fuer das Menue-Label (erste Zeile, max 50)."""
-        first = (message or "").split("\n", 1)[0].strip()
+        first = clean_text(message or "").split("\n", 1)[0].strip()
         return first if len(first) <= 50 else first[:49] + "…"
 
     def on_stats_panel_whitelist_menu_requested(self, event: StatsPanel.WhitelistMenuRequested) -> None:
@@ -1034,7 +1075,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                 self.notify(t("ctx.wl_already"), severity="warning")
                 return
             if self._persist_and_reapply_whitelist(wl):
-                self.notify(t("ctx.wl_added", pattern=pattern))
+                self.notify(clean_text(t("ctx.wl_added", pattern=pattern)), markup=False)
         elif kind == "rm":
             if not wl.remove_pattern(pattern):
                 self.notify(t("ctx.wl_none_removed"), severity="warning")
@@ -1067,7 +1108,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         try:
             wl.save()
         except Exception as e:
-            self._write_log(f"[red]{t('log.whitelist_error', error=e)}[/red]")
+            self._write_log(f"[red]{t('log.whitelist_error', error=markup_safe(e))}[/red]")
             self.notify(t("ctx.wl_save_failed"), severity="error")
             return False
         for r in self._results:
@@ -1093,7 +1134,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             self.notify(t("ctx.rescan_busy"), severity="warning")
             return
 
-        self._write_log(f"[dim]{t('ctx.rescanning', url=self.link_markup(result.url, result.url))}[/dim]")
+        self._write_log(f"[dim]{t('ctx.rescanning', url=self.link_markup(markup_safe(result.url), result.url))}[/dim]")
 
         # Result zuruecksetzen, damit die Tabelle "pending"-Spinner zeigt
         result.status = PageStatus.PENDING
@@ -1120,6 +1161,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             accept_consent=self.accept_consent,
             trigger_lazy_load=self.trigger_lazy_load,
             proxy=self.proxy_url,
+            cookie_target=self._target_url,
         )
 
         def on_result(updated: ScanResult) -> None:
@@ -1140,8 +1182,8 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                 on_log=self._write_log,
             )
         except Exception as exc:
-            self._write_log(f"[red]{t('notify.scan_error', error=exc)}[/red]")
-            self.notify(t("notify.scan_error", error=exc), severity="error")
+            self._write_log(f"[red]{t('notify.scan_error', error=markup_safe(exc))}[/red]")
+            self.notify(clean_text(t("notify.scan_error", error=exc)), severity="error", markup=False)
         finally:
             with contextlib.suppress(Exception):
                 await scanner._cleanup()
@@ -1200,7 +1242,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         try:
             copy_png_to_clipboard(png)
         except Exception as exc:
-            self.notify(t("preview.copy_failed", error=exc), severity="error")
+            self.notify(clean_text(t("preview.copy_failed", error=exc)), severity="error", markup=False)
             return
         self.notify(t("preview.copied"))
 
@@ -1218,10 +1260,10 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         try:
             path.write_bytes(png)
         except Exception as exc:
-            self.notify(t("preview.copy_failed", error=exc), severity="error")
+            self.notify(clean_text(t("preview.copy_failed", error=exc)), severity="error", markup=False)
             return
-        self._write_log(f"[green]{t('preview.saved', path=self.link_markup(str(path), str(path)))}[/green]")
-        self.notify(t("preview.saved", path=str(path)))
+        self._write_log(f"[green]{t('preview.saved', path=self.file_link_markup(str(path)))}[/green]")
+        self.notify(t("preview.saved", path=str(path)), markup=False)
 
     async def on_unmount(self) -> None:
         """Beendet den Preview-Sidecar sauber.
@@ -1264,15 +1306,15 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         saved_json = Reporter.save_json(
             self._results, summary, json_path, error_weight=self._settings.score_error_weight
         )
-        self._write_log(f"[green]{t('log.json_report', path=self.link_markup(saved_json, saved_json))}[/green]")
+        self._write_log(f"[green]{t('log.json_report', path=self.file_link_markup(saved_json))}[/green]")
 
         html_path = f"{base_name}.html"
         saved_html = Reporter.save_html(
             self._results, summary, html_path, error_weight=self._settings.score_error_weight
         )
-        self._write_log(f"[green]{t('log.html_report', path=self.link_markup(saved_html, saved_html))}[/green]")
+        self._write_log(f"[green]{t('log.html_report', path=self.file_link_markup(saved_html))}[/green]")
 
-        self.notify(t("notify.reports_saved", json_path=json_path, html_path=html_path))
+        self.notify(t("notify.reports_saved", json_path=json_path, html_path=html_path), markup=False)
 
     def _save_reports_auto(self, summary: ScanSummary) -> None:
         """Speichert Reports automatisch (CLI-Parameter)."""
@@ -1280,12 +1322,12 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             path = Reporter.save_json(
                 self._results, summary, self.output_json, error_weight=self._settings.score_error_weight
             )
-            self._write_log(f"[green]{t('log.json_report', path=self.link_markup(path, path))}[/green]")
+            self._write_log(f"[green]{t('log.json_report', path=self.file_link_markup(path))}[/green]")
         if self.output_html:
             path = Reporter.save_html(
                 self._results, summary, self.output_html, error_weight=self._settings.score_error_weight
             )
-            self._write_log(f"[green]{t('log.html_report', path=self.link_markup(path, path))}[/green]")
+            self._write_log(f"[green]{t('log.html_report', path=self.file_link_markup(path))}[/green]")
 
     def action_export_jira(self) -> None:
         """Kopiert eine JIRA-Tabelle der Fehler-Seiten in die Zwischenablage.
@@ -1349,7 +1391,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             for idx, err in enumerate(ignored, 1):
                 lines.append(f"  {idx}. [{err.error_type.value.upper()}] {err.message}")
 
-        self.copy_to_clipboard("\n".join(lines))
+        self.copy_to_clipboard(clean_text("\n".join(lines)))
         self.notify(t("notify.details_copied"))
 
     def action_show_top_errors(self) -> None:
@@ -1571,10 +1613,13 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             new_val = getattr(self._settings, key)
             if old_val == new_val:
                 continue
-            self._write_log(
-                f"[green]{t('log.setting_changed', label=label, old=_fmt_setting(old_val), new=_fmt_setting(new_val))}[/green]"
-            )
             changes_logged += 1
+            if key == "cookies":
+                self._write_log(f"[green]{t('log.setting_changed_hidden', label=label)}[/green]")
+                continue
+            self._write_log(
+                f"[green]{t('log.setting_changed', label=label, old=markup_safe(_fmt_setting(old_val)), new=markup_safe(_fmt_setting(new_val)))}[/green]"
+            )
         if changes_logged == 0:
             self._write_log(f"[dim]{t('log.no_settings_changed')}[/dim]")
 
@@ -1630,13 +1675,14 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             return
 
         self.sitemap_url = entry.sitemap_url
-        self.sub_title = self.sitemap_url
+        self._target_url = entry.target_url or entry.sitemap_url
+        self.sub_title = clean_text(self.sitemap_url)
         self._write_log(
             t(
                 "log.history_params",
             )
         )
-        self._write_log(t("log.sitemap_label", url=self.link_markup(self.sitemap_url, self.sitemap_url)))
+        self._write_log(t("log.sitemap_label", url=self.link_markup(markup_safe(self.sitemap_url), self.sitemap_url)))
 
         # Sitemap laden (Scan startet User manuell mit "s")
         self._load_sitemap()
@@ -1734,6 +1780,31 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             self._scan_running = False
         self.exit()
 
+    # --- Links ----------------------------------------------------------------
+
+    def link_markup(self, text: str, target: str) -> str:
+        """Erzeugt einen klickbaren Link, aber nur fuer http(s).
+
+        Die Basisklasse gibt jedes andere Ziel an das Betriebssystem - eine
+        fremde Sitemap koennte damit Dateien und Programme starten lassen.
+
+        Args:
+            text: Sichtbarer Linktext, Fremdtext bereits mit ``markup_safe`` maskiert.
+            target: Klickziel (unmaskiert).
+
+        Returns:
+            Link-Markup oder der unveraenderte ``text``.
+        """
+        return super().link_markup(text, target) if is_web_url(target) else text
+
+    def file_link_markup(self, path: str) -> str:
+        """Verlinkt eine Datei, die das Programm selbst geschrieben hat."""
+        return super().link_markup(markup_safe(path), path)
+
+    def linkify_urls(self, message: str) -> str:
+        """Verlinkt rohe http(s)-URLs in einer bereits maskierten Markup-Zeile."""
+        return _URL_RE.sub(lambda m: self.link_markup(m.group(1), m.group(1)), message)
+
     # --- Logging-Bridge -----------------------------------------------------
 
     def _write_log(self, line: str) -> None:
@@ -1744,11 +1815,14 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         gehoeren zu Seiten, die ohnehin nicht mehr gewertet werden, rauschen aber
         sekundenlang weiter - und lassen den Abbruch wirkungslos aussehen. Die
         Zeilen auf der ersten Ebene (Ergebnis je Seite, Abschluss) bleiben.
+
+        ``line`` ist Rich-Markup, Fremdwerte darin maskiert der Aufrufer mit
+        ``markup_safe``.
         """
         if self._scan_cancelled and line.startswith(" "):
             return
         with contextlib.suppress(Exception):
-            self.query_one("#scan-log", LogPanel).write_log(self.linkify_urls(line))
+            self.query_one("#scan-log", LogPanel).write_log(self.linkify_urls(clean_text(line)))
 
 
 _BAR_WIDTH = 20
@@ -1848,17 +1922,18 @@ class _SitemapErrorScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         from textual.widgets import Static
 
-        # URLs in der Fehlermeldung Hover-klickbar machen. Markup-Sonderzeichen
-        # in der Meldung zuerst escapen, dann linkify - sonst frisst Rich
-        # eckige Klammern als Tag und der Link wird unsichtbar.
+        # URLs in der Fehlermeldung Hover-klickbar machen. Zeilenweise, weil
+        # markup_safe einzeilig ist, und als Text, weil Static einen String mit
+        # Textuals eigenem Parser auswerten wuerde.
         linkify = getattr(self.app, "linkify_urls", None)
-        body = escape_markup(self._message)
+        lines = [markup_safe(line) for line in self._message.split("\n")]
         if callable(linkify):
-            body = linkify(body)
+            lines = [linkify(line) for line in lines]
+        body = Text("\n").join(Text.from_markup(line, emoji=False) for line in lines)
 
         with Vertical():
             yield Static(t("sitemap_error.title"), id="error-title")
-            yield Static(body, id="error-message", markup=True)
+            yield Static(body, id="error-message")
             with Horizontal(id="error-buttons"):
                 yield Button(t("binding.close"), variant="primary", id="error-close")
 
