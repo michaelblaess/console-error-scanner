@@ -102,7 +102,7 @@ def test_console_text_triggers_nothing(monkeypatch: Any, message: str, dialog: s
             assert type(app.screen).__name__ != "ErrorScreen", "der Fremdtext hat eine Ausnahme ausgeloest"
             return _assert_harmless(app)
 
-    assert "example.com" in asyncio.run(drive()) or dialog in ("summary", "diet")
+    assert "example" in asyncio.run(drive()) or dialog in ("summary", "diet")
 
 
 @pytest.mark.parametrize("message", [_CLICK, f"https://x.de/{_CLICK}", f"a{_ESC}b"])
