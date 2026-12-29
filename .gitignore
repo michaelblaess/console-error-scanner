@@ -23,3 +23,7 @@ history/
 .claude/
 # Alle XML-Dateien sind lokale Test-Sitemaps, keine gehoeren ins Repo
 *.xml
+
+# Interne Notizen bleiben lokal
+TODO.md
+*PLAN*.md
