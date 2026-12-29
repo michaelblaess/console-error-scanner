@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "console-error-scanner"
-version = "1.16.4"
+version = "1.17.0"
 description = "TUI tool to scan websites for console errors and HTTP errors"
 readme = "README.md"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ dependencies = [
     "Pillow>=10.0",
     "textual-image[textual]>=0.12.0",
     "textual-themes[textual]>=0.15.1",
-    "textual-widgets>=0.32.1",
+    "textual-widgets>=0.32.3",
     "textual-fspicker>=0.4.0",
     "pywin32>=308; sys_platform == 'win32'",
     "textual-slider>=0.2.0",
