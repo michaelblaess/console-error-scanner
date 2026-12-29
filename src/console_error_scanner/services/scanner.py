@@ -14,8 +14,9 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from ..i18n import t
 from ..models.cookies import browser_cookies
 from ..models.scan_result import ErrorType, PageError, PageStatus, ResourceSize, ScanResult
+from ..models.tls import certificate_message, httpx_verify, is_certificate_error
 from ..text_safety import is_web_url, markup_safe
-from .chromium import sandbox_enabled
+from .chromium import launch_browser
 from .rate_limit import RateLimiter
 
 
@@ -61,6 +62,7 @@ class Scanner:
         proxy: str = "",
         rate_per_minute: int = 60,
         cookie_target: str = "",
+        verify_tls: bool = True,
     ) -> None:
         self.concurrency = concurrency
         self.timeout = timeout
@@ -70,6 +72,7 @@ class Scanner:
         self.cookies = cookies or []
         # Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
         self.cookie_target = cookie_target
+        self.verify_tls = verify_tls
         self.accept_consent = accept_consent
         self.trigger_lazy_load = trigger_lazy_load
         # 0 = kein Limit. Jede Seite laeuft durch einen echten Browser und
@@ -117,6 +120,8 @@ class Scanner:
                 on_log(msg)
 
         log(t("scanner.start", total=total, concurrency=self.concurrency, timeout=self.timeout))
+        if not self.verify_tls:
+            log(f"[yellow]{t('log.tls_off')}[/yellow]")
 
         try:
             self._playwright = await async_playwright().start()
@@ -214,6 +219,17 @@ class Scanner:
                 if self._cancelled:  # der Fehler kommt vom Abbruch selbst
                     return
 
+                if is_certificate_error(e):
+                    # Ein weiterer Versuch aendert daran nichts
+                    result.status = PageStatus.ERROR
+                    message = certificate_message(result.url, e)
+                    # Als Fehler der Seite fuehren, sonst zaehlt sie im Ergebnis als sauber
+                    result.errors.append(
+                        PageError(error_type=ErrorType.CONSOLE_ERROR, message=message, source=result.url)
+                    )
+                    log(f"  [bold red]{markup_safe(message)}[/bold red]")
+                    return
+
                 if attempt < self.MAX_RETRIES - 1:
                     wait_time = self.BACKOFF_BASE_SECONDS * (2**attempt)
                     log(
@@ -256,7 +272,7 @@ class Scanner:
             raise RuntimeError("Browser nicht verbunden")
 
         context = await self._browser.new_context(
-            ignore_https_errors=True,
+            ignore_https_errors=not self.verify_tls,
             java_script_enabled=True,
             user_agent=self.user_agent,
         )
@@ -780,34 +796,7 @@ class Scanner:
         Returns:
             Playwright Browser-Instanz.
         """
-        launch_args = [
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-        ]
-
-        # Playwright-Chromium liest Proxy NICHT aus den Umgebungsvariablen -
-        # er muss explizit als launch-Argument uebergeben werden.
-        proxy = {"server": self.proxy_url} if self.proxy_url else None
-
-        # System-Chrome bevorzugen
-        try:
-            return await self._playwright.chromium.launch(
-                channel="chrome",
-                headless=self.headless,
-                args=launch_args,
-                chromium_sandbox=sandbox_enabled(),
-                proxy=proxy,
-            )
-        except Exception:
-            pass
-
-        # Fallback: gebundeltes Chromium
-        return await self._playwright.chromium.launch(
-            headless=self.headless,
-            args=launch_args,
-            chromium_sandbox=sandbox_enabled(),
-            proxy=proxy,
-        )
+        return await launch_browser(self._playwright, headless=self.headless, proxy=self.proxy_url)
 
     async def _check_network(self) -> bool:
         """Prueft ob das Netzwerk erreichbar ist.
@@ -816,11 +805,14 @@ class Scanner:
             True wenn Netzwerk verfuegbar.
         """
         try:
-            async with httpx.AsyncClient(timeout=5.0, verify=False, proxy=self.proxy_url or None) as client:
+            async with httpx.AsyncClient(
+                timeout=5.0, verify=httpx_verify(self.verify_tls), proxy=self.proxy_url or None
+            ) as client:
                 response = await client.head("https://www.google.com")
                 return response.status_code < 500
-        except Exception:
-            return False
+        except Exception as e:
+            # Ein abgelehntes Zertifikat beweist, dass jemand geantwortet hat
+            return is_certificate_error(e)
 
     async def _wait_for_network(self, max_wait: int = 60) -> None:
         """Wartet bis das Netzwerk wieder verfuegbar ist.

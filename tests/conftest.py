@@ -13,6 +13,8 @@ Modul- und Klassenkonstanten fest und werden beim Import einmal aus
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,11 +25,14 @@ from console_error_scanner.models.history import History
 from console_error_scanner.models.settings import Settings
 from console_error_scanner.services import preview_service as preview_module
 
+# Playwright sucht seine Browser unter HOME, und das biegt die Fixture unten um.
+if sys.platform != "win32":
+    _cache = "Library/Caches" if sys.platform == "darwin" else ".cache"
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / _cache / "ms-playwright"))
+
 
 @pytest.fixture(autouse=True)
-def _isolated_home(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-) -> Path:
+def _isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Verlegt alle Nutzerdateien in ein Wegwerf-Verzeichnis.
 
     Bewusst ueber ``tmp_path_factory`` und NICHT unter ``tmp_path``: Letzteres

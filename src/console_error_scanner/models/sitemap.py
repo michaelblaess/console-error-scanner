@@ -12,6 +12,7 @@ from ..i18n import t
 from ..text_safety import is_web_url, markup_safe
 from .cookies import client_cookie_options
 from .fetch import MAX_ROBOTS_BYTES, MAX_SITEMAP_BYTES, FetchLimitError, fetch_limited
+from .tls import certificate_message, httpx_verify, is_certificate_error
 
 # Standard-Namespace fuer Sitemaps
 SITEMAP_NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
@@ -63,6 +64,7 @@ class SitemapParser:
         cookies: list[dict[str, str]] | None = None,
         proxy: str = "",
         cookie_target: str = "",
+        verify_tls: bool = True,
     ) -> None:
         self.sitemap_url = sitemap_url
         self.url_filter = url_filter
@@ -70,6 +72,7 @@ class SitemapParser:
         self.proxy = proxy.strip()
         # Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
         self.cookie_target = cookie_target
+        self.verify_tls = verify_tls
         # Anzahl der beim Parsen verworfenen Eintraege (kein http(s)).
         self.rejected_count = 0
 
@@ -114,7 +117,7 @@ class SitemapParser:
                 async with httpx.AsyncClient(
                     timeout=30.0,
                     follow_redirects=True,
-                    verify=False,
+                    verify=httpx_verify(self.verify_tls),
                     proxy=self.proxy or None,
                     **client_cookie_options(self.cookies, self.cookie_target),
                 ) as client:
@@ -124,6 +127,8 @@ class SitemapParser:
             except FetchLimitError as e:
                 raise SitemapError(str(e)) from e
             except Exception as e:
+                if is_certificate_error(e):
+                    raise SitemapError(certificate_message(self.sitemap_url, e)) from e
                 last_error = e
                 if attempt < max_retries - 1:
                     import asyncio
@@ -212,6 +217,7 @@ async def discover_sitemap(
     log: callable = None,
     proxy: str = "",
     cookie_target: str = "",
+    verify_tls: bool = True,
 ) -> str:
     """Findet die Sitemap-URL fuer eine Domain automatisch.
 
@@ -226,6 +232,7 @@ async def discover_sitemap(
         log: Optionale Log-Funktion fuer Statusmeldungen.
         proxy: Optionale Proxy-URL.
         cookie_target: Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
+        verify_tls: False nimmt jedes Zertifikat an.
 
     Returns:
         Die gefundene Sitemap-URL.
@@ -245,7 +252,7 @@ async def discover_sitemap(
     async with httpx.AsyncClient(
         timeout=15.0,
         follow_redirects=True,
-        verify=False,
+        verify=httpx_verify(verify_tls),
         proxy=(proxy or "").strip() or None,
         **client_cookie_options(cookies, cookie_target),
     ) as client:
@@ -261,11 +268,19 @@ async def discover_sitemap(
                     log(f"    {t('log.urls_rejected', count=len(entries) - len(sitemap_urls))}")
                 for sitemap_url in sitemap_urls:
                     log(f"    {t('sitemap.discovery_robots_entry', url=markup_safe(sitemap_url))}")
-                    if await _is_valid_sitemap(client, sitemap_url):
+                    try:
+                        found = await _is_valid_sitemap(client, sitemap_url)
+                    except SitemapError as e:
+                        # Fremder Host moeglich, daher mit den Standardpfaden weiter
+                        log(f"    [yellow]{markup_safe(e)}[/yellow]")
+                        continue
+                    if found:
                         log(f"    [green]{t('sitemap.discovery_found', url=markup_safe(sitemap_url))}[/green]")
                         return sitemap_url
                     log(f"    {t('sitemap.discovery_unreachable', url=markup_safe(sitemap_url))}")
-        except Exception:
+        except Exception as e:
+            if is_certificate_error(e):
+                raise SitemapError(certificate_message(robots_url, e)) from e
             log(f"    {t('sitemap.discovery_robots_unreachable')}")
 
         # Phase 2: Typische Pfade durchprobieren
@@ -315,6 +330,9 @@ async def _is_valid_sitemap(client: httpx.AsyncClient, url: str) -> bool:
 
     Returns:
         True wenn die URL HTTP 200 liefert und XML-Inhalt enthaelt.
+
+    Raises:
+        SitemapError: Wenn das Zertifikat abgelehnt wird.
     """
     try:
         response = await client.head(url)
@@ -329,8 +347,9 @@ async def _is_valid_sitemap(client: httpx.AsyncClient, url: str) -> bool:
             if response.status_code in (200, 206):
                 text = response.text[:512]
                 return "<?xml" in text or "<urlset" in text or "<sitemapindex" in text
-    except Exception:
-        pass
+    except Exception as e:
+        if is_certificate_error(e):
+            raise SitemapError(certificate_message(url, e)) from e
     return False
 
 

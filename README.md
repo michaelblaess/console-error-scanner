@@ -162,6 +162,7 @@ CLI flags override the persisted settings for the current run. Everything except
 | `--user-agent` | | Chrome 131 | Custom user-agent string |
 | `--cookie` | | | Set cookie (NAME=VALUE), can be used multiple times. Only sent to the host of the entered URL |
 | `--whitelist` | `-w` | settings | Path to the whitelist JSON (ignore known errors) |
+| `--insecure` | | false | Do not verify HTTPS certificates in this run (not saved). Permanently: Settings > Network |
 | `--no-consent` | | false | Do NOT accept cookie consent (banner is only hidden) |
 | `--no-scroll` | | false | Do not scroll the page (no lazy-loading trigger) |
 

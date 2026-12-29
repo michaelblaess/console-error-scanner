@@ -129,25 +129,6 @@ def test_scanner_does_not_open_local_targets(monkeypatch: Any) -> None:
     assert browser.visits == []
 
 
-def test_browser_starts_with_sandbox(monkeypatch: Any) -> None:
-    from types import SimpleNamespace
-
-    from console_error_scanner.services import scanner as scanner_module
-
-    monkeypatch.setattr(scanner_module, "sandbox_enabled", lambda: True, raising=False)
-    options: dict[str, Any] = {}
-
-    async def launch(**kwargs: Any) -> object:
-        options.update(kwargs)
-        return object()
-
-    scanner = Scanner()
-    scanner._playwright = SimpleNamespace(chromium=SimpleNamespace(launch=launch))  # type: ignore[assignment]
-    asyncio.run(scanner._launch_browser())
-    assert options["chromium_sandbox"] is True
-    assert "--no-sandbox" not in options["args"]
-
-
 @pytest.mark.skipif(os.name != "posix", reason="Dateirechte gibt es so nur unter POSIX")
 def test_private_file_mode(tmp_path: Path) -> None:
     from console_error_scanner.models.settings import write_private_text

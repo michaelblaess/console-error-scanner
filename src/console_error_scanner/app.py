@@ -10,6 +10,7 @@ import time
 import traceback
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from rich.text import Text
@@ -53,6 +54,9 @@ from .widgets.preview_panel import PreviewPanel
 from .widgets.results_table import ResultsTable
 from .widgets.stats_panel import StatsPanel
 from .widgets.summary_panel import SummaryHeader
+
+if TYPE_CHECKING:
+    from .services.preview_service import PreviewService
 
 # Ohne Backslash: im Linktext wuerde er ein dahinter maskiertes Tag wieder wirksam
 # machen, direkt vor dem Link wuerde er dessen oeffnendes Tag maskieren.
@@ -126,6 +130,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         accept_consent: bool | None = None,
         trigger_lazy_load: bool | None = None,
         respect_robots: bool | None = None,
+        insecure: bool = False,
     ) -> None:
         super().__init__()
 
@@ -171,6 +176,9 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         self.size_warn_mb: int = self._settings.size_warn_mb
         # Optionaler Corporate-Proxy (Zscaler) fuer httpx + Playwright.
         self.proxy_url: str = self._settings.proxy_url
+        # Bewusst getrennt von den Einstellungen: --insecure gilt nur fuer diesen
+        # Lauf und darf bei keinem Speichern in der Datei landen.
+        self._insecure = insecure
 
         # Theme aus Settings uebernehmen. Ein gespeichertes Theme kann
         # verschwunden sein: die Bibliothek wurde herabgestuft, das Theme
@@ -208,9 +216,14 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         # blinkt, bis der Scan startet.
         self._scan_ready: bool = False
         self._attention_on: bool = False
-        self._preview_service = None  # PreviewService lazy beim ersten Bild
+        self._preview_service: PreviewService | None = None  # PreviewService lazy beim ersten Bild
 
         self._apply_binding_i18n()
+
+    @property
+    def verify_tls(self) -> bool:
+        """True, wenn HTTPS-Zertifikate in diesem Lauf geprueft werden."""
+        return self._settings.verify_tls and not self._insecure
 
     def _apply_binding_i18n(self) -> None:
         """Setzt uebersetzte Description + Tooltip auf jedes Footer-Binding."""
@@ -433,6 +446,8 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
     async def _load_sitemap(self) -> None:
         """Laedt die Sitemap und zeigt die URLs an."""
         self._start_sitemap_loading()
+        if not self.verify_tls:
+            self._write_log(f"[yellow]{t('log.tls_off')}[/yellow]")
 
         if is_local_file(self.sitemap_url):
             self._write_log(t("log.loading_local_sitemap", url=markup_safe(self.sitemap_url)))
@@ -445,6 +460,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                     log=self._write_log,
                     proxy=self.proxy_url,
                     cookie_target=self._target_url,
+                    verify_tls=self.verify_tls,
                 )
             except SitemapError as e:
                 self._stop_sitemap_loading()
@@ -462,6 +478,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
                 cookies=self.cookies,
                 proxy=self.proxy_url,
                 cookie_target=self._target_url,
+                verify_tls=self.verify_tls,
             )
             self._urls = await parser.parse()
         except SitemapError as e:
@@ -492,7 +509,15 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         # robots.txt, und wer die Seite ausliefern darf, liefert sie ohnehin mit aus.
         if self.respect_robots and self._urls:
             robots = RobotsChecker()
-            await robots.load(self._urls[0], cookies=self.cookies, proxy=self.proxy_url, cookie_target=self._target_url)
+            await robots.load(
+                self._urls[0],
+                cookies=self.cookies,
+                proxy=self.proxy_url,
+                cookie_target=self._target_url,
+                verify_tls=self.verify_tls,
+            )
+            if robots.tls_error:
+                self._write_log(f"[yellow]{t('log.robots_tls_error', error=markup_safe(robots.tls_error))}[/yellow]")
             allowed = []
             for index, url in enumerate(self._urls):
                 if index % 200 == 0:  # Oberflaeche bei grossen Listen bedienbar halten
@@ -700,6 +725,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             proxy=self.proxy_url,
             rate_per_minute=self.rate_per_minute,
             cookie_target=self._target_url,
+            verify_tls=self.verify_tls,
         )
 
         def on_result(result: ScanResult) -> None:
@@ -1162,6 +1188,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             trigger_lazy_load=self.trigger_lazy_load,
             proxy=self.proxy_url,
             cookie_target=self._target_url,
+            verify_tls=self.verify_tls,
         )
 
         def on_result(updated: ScanResult) -> None:
@@ -1209,9 +1236,12 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
         panel.show_loading(url)
         if self._preview_service is None:
             self._preview_service = PreviewService(proxy=self.proxy_url)
+        self._preview_service.verify_tls = self.verify_tls
         # on_phase aktualisiert die Live-Phase im Panel. Der Worker laeuft im
         # Textual-Event-Loop, daher ist der direkte Widget-Zugriff sicher.
         data = await self._preview_service.capture(url, on_phase=panel.set_phase)
+        if self._preview_service.last_error:
+            self._write_log(f"[red]{markup_safe(self._preview_service.last_error)}[/red]")
         # Cursor kann zwischenzeitlich weitergewandert sein - nur anzeigen,
         # wenn dieser Worker noch zur aktuellen URL gehoert.
         if panel.current_url() == url or panel.current_url() == "":
@@ -1507,6 +1537,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             "cookies": self._settings.cookies,
             "whitelist_path": self._settings.whitelist_path,
             "proxy_url": self._settings.proxy_url,
+            "verify_tls": self._settings.verify_tls,
             "jira_format": self._settings.jira_format,
         }
         self.push_screen(
@@ -1540,6 +1571,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             "cookies": self._settings.cookies,
             "whitelist_path": self._settings.whitelist_path,
             "proxy_url": self._settings.proxy_url,
+            "verify_tls": self._settings.verify_tls,
         }
 
         old_whitelist_path = self._settings.whitelist_path
@@ -1563,6 +1595,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             str(result.get("score_error_weight", self._settings.score_error_weight))
         )
         self._settings.proxy_url = str(result.get("proxy_url", self._settings.proxy_url))
+        self._settings.verify_tls = bool(result.get("verify_tls", self._settings.verify_tls))
         self._settings.jira_format = str(result.get("jira_format", self._settings.jira_format))
         self._settings.save()
 
@@ -1606,6 +1639,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
             ("user_agent", t("settings.user_agent_label")),
             ("cookies", t("settings.cookies_label")),
             ("whitelist_path", t("settings.whitelist_label")),
+            ("verify_tls", t("settings.tls_label")),
         ]
         changes_logged = 0
         for key, label in diff_fields:

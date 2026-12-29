@@ -165,6 +165,12 @@ def main() -> None:
         help="robots.txt ignorieren (nur fuer eigene Seiten sinnvoll)",
     )
     parser.add_argument(
+        "--insecure",
+        action="store_true",
+        default=False,
+        help="HTTPS-Zertifikate in diesem Lauf nicht pruefen (wird nicht gespeichert)",
+    )
+    parser.add_argument(
         "--lang",
         default=saved_lang,
         choices=SUPPORTED_LANGUAGES,
@@ -219,6 +225,7 @@ def main() -> None:
             accept_consent=(not args.no_consent) if args.no_consent is not None else None,
             trigger_lazy_load=(not args.no_scroll) if args.no_scroll is not None else None,
             respect_robots=(not args.ignore_robots) if args.ignore_robots is not None else None,
+            insecure=args.insecure,
         )
         app.run()
     finally:

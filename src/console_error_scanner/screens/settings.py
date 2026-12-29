@@ -181,6 +181,13 @@ class ScannerSettingsScreen(BaseSettingsScreen):
                     id="set-proxy-url",
                 )
             yield Static(t("settings.proxy_hint"), classes="settings-hint")
+            with Horizontal(classes="settings-row"):
+                yield from self._label_with_icon(t("settings.tls_label"), t("settings.tls_tip"))
+                yield Checkbox(
+                    t("settings.tls_checkbox"),
+                    value=bool(self._settings.get("verify_tls", True)),
+                    id="set-verify-tls",
+                )
 
         with TabPane(t("settings.tab_export"), id="settings-tab-export"), VerticalScroll():
             with Horizontal(classes="settings-row"):
@@ -257,6 +264,7 @@ class ScannerSettingsScreen(BaseSettingsScreen):
         settings["user_agent"] = self.query_one("#set-user-agent", Input).value.strip()
         settings["cookies"] = self.query_one("#set-cookies", Input).value.strip()
         settings["proxy_url"] = self.query_one("#set-proxy-url", Input).value.strip()
+        settings["verify_tls"] = self.query_one("#set-verify-tls", Checkbox).value
         jira_select = self.query_one("#set-jira-format", Select)
         jira_value = jira_select.value
         settings["jira_format"] = str(jira_value) if jira_value is not Select.BLANK else "markdown"

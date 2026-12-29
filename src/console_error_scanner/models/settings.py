@@ -102,6 +102,8 @@ class Settings:
         size_warn_mb:
             Schwellwert in MB: ueberschreitet die Seitengroesse diesen Wert,
             wird die URL in der Liste rot hervorgehoben. 0 = aus.
+        verify_tls:
+            HTTPS-Zertifikate pruefen (httpx und Browser).
         score_error_weight:
             Gewicht der Fehlerquote im Site-Score (in Prozent, 0-100). Das
             Gewicht der Seitengroesse ist der Rest (100 - score_error_weight).
@@ -128,6 +130,7 @@ class Settings:
     size_warn_mb: int = 10
     score_error_weight: int = 60
     proxy_url: str = ""
+    verify_tls: bool = True
     # JIRA-Exportformat: "markdown" (Jira Cloud) oder "wiki" (Server/DC).
     jira_format: str = "markdown"
 
@@ -155,6 +158,7 @@ class Settings:
             "size_warn_mb": self.size_warn_mb,
             "score_error_weight": self.score_error_weight,
             "proxy_url": self.proxy_url,
+            "verify_tls": self.verify_tls,
             "jira_format": self.jira_format,
         }
 
@@ -193,6 +197,8 @@ class Settings:
                 size_warn_mb=int(data.get("size_warn_mb", 10)),
                 score_error_weight=int(data.get("score_error_weight", 60)),
                 proxy_url=str(data.get("proxy_url", "")),
+                # Nur ein ausdrueckliches false schaltet ab, kein null oder ""
+                verify_tls=data.get("verify_tls", True) is not False,
                 jira_format=("wiki" if str(data.get("jira_format", "markdown")).lower() == "wiki" else "markdown"),
             )
         except Exception as exc:

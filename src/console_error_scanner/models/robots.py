@@ -18,6 +18,7 @@ import httpx
 
 from .cookies import client_cookie_options
 from .fetch import MAX_ROBOTS_BYTES, fetch_limited
+from .tls import certificate_message, httpx_verify, is_certificate_error
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,8 @@ class RobotsChecker:
         # welche Regel bei mehreren Treffern gewinnt (spezifischste zuerst).
         self._rules: list[tuple[int, _PathPattern, bool]] = []
         self._loaded = False
+        # Erklaerung, wenn robots.txt am Zertifikat scheiterte.
+        self.tls_error = ""
 
     async def load(
         self,
@@ -87,6 +90,7 @@ class RobotsChecker:
         proxy: str = "",
         client: httpx.AsyncClient | None = None,
         cookie_target: str = "",
+        verify_tls: bool = True,
     ) -> None:
         """Laedt die robots.txt zur angegebenen URL.
 
@@ -106,6 +110,8 @@ class RobotsChecker:
             geoeffnet. Dient vor allem der Testbarkeit ohne Netzwerk.
             cookie_target:
             Vom Anwender eingegebene URL - nur deren Host bekommt die Cookies.
+            verify_tls:
+            False nimmt jedes Zertifikat an.
         """
         parsed = urlparse(base_url)
         robots_url = urlunparse((parsed.scheme, parsed.netloc, "/robots.txt", "", "", ""))
@@ -117,13 +123,14 @@ class RobotsChecker:
                 async with httpx.AsyncClient(
                     timeout=10.0,
                     follow_redirects=True,
-                    verify=False,
+                    verify=httpx_verify(verify_tls),
                     proxy=proxy.strip() or None,
                     **client_cookie_options(cookies, cookie_target),
                 ) as own_client:
                     await self._fetch(own_client, robots_url)
-        except Exception:  # noqa: BLE001 - robots.txt ist optional
-            pass
+        except Exception as e:  # noqa: BLE001 - robots.txt ist optional
+            if is_certificate_error(e):
+                self.tls_error = certificate_message(robots_url, e)
         self._loaded = True
 
     async def _fetch(self, client: httpx.AsyncClient, robots_url: str) -> None:
