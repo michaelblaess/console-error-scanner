@@ -827,6 +827,7 @@ class ConsoleErrorScannerApp(CrashGuard, ClickableLinksMixin, LogRouter, App):
 
         if self.output_json or self.output_html:
             self._save_reports_auto(summary_data)
+            self.exit()
 
         # Footer-Binding "z Zusammenfassung" jetzt aktivieren (Scan ist durch).
         self.refresh_bindings()
