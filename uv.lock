@@ -189,7 +189,7 @@ wheels = [
 
 [[package]]
 name = "console-error-scanner"
-version = "1.17.1"
+version = "1.17.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
